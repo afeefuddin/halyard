@@ -1,0 +1,26 @@
+{
+  "name": "halyard",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.12.4",
+  "scripts": {
+    "bot": "pnpm --filter @halyard/bot start",
+    "store": "pnpm --filter @halyard/sample-store start",
+    "sim": "pnpm --filter @halyard/simulator start --",
+    "probe": "pnpm --filter @halyard/bot probe",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @halyard/bot test",
+    "seed": "pnpm --filter @halyard/bot seed"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "better-sqlite3",
+      "esbuild"
+    ]
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  }
+}

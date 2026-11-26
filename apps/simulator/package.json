@@ -1,0 +1,9 @@
+{
+  "name": "@halyard/simulator",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx --env-file-if-exists=../../.env src/sim.ts",
+    "typecheck": "tsc -p ."
+  }
+}

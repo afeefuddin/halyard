@@ -1,0 +1,12 @@
+{
+  "name": "@halyard/sample-store",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx --env-file-if-exists=../../.env src/server.ts",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "flagsmith-nodejs": "8.1.2"
+  }
+}

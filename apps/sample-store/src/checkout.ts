@@ -1,0 +1,40 @@
+import { flagsFor } from "./flags.js";
+import { track } from "./telemetry.js";
+
+// Error injection for the demo (set from the simulator): only the NEW checkout breaks.
+export const chaos = { newCheckoutErrorRate: 0 };
+
+// Which Flagsmith environment STORE_FLAGSMITH_ENV_KEY belongs to, so Halyard attributes metrics correctly.
+const environment = process.env.STORE_ENVIRONMENT ?? process.env.FLAGSMITH_DEFAULT_ENV ?? "production";
+
+export interface CheckoutResult {
+  flow: "new" | "legacy";
+  ok: boolean;
+  completed: boolean;
+  total: number;
+}
+
+function legacyCheckout(cart: number[]): CheckoutResult {
+  const total = cart.reduce((a, b) => a + b, 0);
+  return { flow: "legacy", ok: true, completed: Math.random() < 0.6, total };
+}
+
+function newCheckout(cart: number[]): CheckoutResult {
+  if (Math.random() < chaos.newCheckoutErrorRate) throw new Error("payment provider timeout");
+  const total = cart.reduce((a, b) => a + b, 0);
+  return { flow: "new", ok: true, completed: Math.random() < 0.7, total };
+}
+
+export async function checkout(userId: string, cart: number[]): Promise<CheckoutResult> {
+  const flags = await flagsFor(userId);
+  const enabled = flags.isFeatureEnabled("new_checkout");
+  try {
+    const result = enabled ? newCheckout(cart) : legacyCheckout(cart);
+    track({ user_id: userId, flag: "new_checkout", environment, enabled, ok: true });
+    if (result.completed) track({ user_id: userId, flag: "new_checkout", environment, enabled, name: "checkout_completed" });
+    return result;
+  } catch (e) {
+    track({ user_id: userId, flag: "new_checkout", environment, enabled, ok: false });
+    throw e;
+  }
+}
