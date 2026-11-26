@@ -5,7 +5,7 @@ import { parsePlan } from "../src/runner/plans.js";
 import { scoreDiff, suggestFlagName } from "../src/github/score.js";
 import { findStale } from "../src/checks/stale.js";
 import { codeDrift, rolloutDrift } from "../src/checks/drift.js";
-import { percentageRules, readSplit } from "../src/flagsmith/client.js";
+import { offRules, percentageRules, readSplit, rolloutSegmentName } from "../src/flagsmith/client.js";
 import { FlagsmithMcp } from "../src/flagsmith/mcp.js";
 import type { Feature } from "../src/flagsmith/client.js";
 import type { Rollout } from "../src/types.js";
@@ -87,7 +87,14 @@ test("drift: archived, deleted, never created, manual split change, default turn
 
 test("segment rules round-trip the split value", () => {
   assert.equal(readSplit({ id: 1, name: "s", rules: percentageRules(37) }), 37);
-  assert.equal(readSplit({ id: 1, name: "s", rules: [{ type: "ALL", conditions: [{ operator: "EQUAL", property: "x", value: "1" }] }] }), null);
+  // Anything but a tree Halyard writes is refused, including a trait-only replacement and a legacy 0% split
+  assert.throws(() => readSplit({ id: 1, name: "s", rules: [{ type: "ALL", conditions: [{ operator: "EQUAL", property: "x", value: "1" }] }] }), /didn't write/);
+  assert.throws(() => readSplit({ id: 1, name: "s", rules: percentageRules(0) }), /didn't write/, "0% split still matches hash 0");
+  // Server serialisation quirks don't break verification: null -> "None", "25" -> "25.0", extra ids
+  const off = JSON.parse(JSON.stringify(offRules()).replaceAll('"value":"1"', '"value":"None"').replaceAll('"type":"ALL"', '"id":3,"type":"ALL"'));
+  assert.equal(readSplit({ id: 1, name: "s", rules: off }), 0);
+  const quirky = JSON.parse(JSON.stringify(percentageRules(25)).replace('"value":"25"', '"value":"25.0"').replace('"property":null', '"property":"None"'));
+  assert.equal(readSplit({ id: 1, name: "s", rules: quirky }), 25);
 });
 
 test("mcp args: flat, suffixed on collision, nested body", () => {
@@ -99,4 +106,9 @@ test("mcp args: flat, suffixed on collision, nested body", () => {
   assert.deepEqual(m.buildArgs("flat", { path: { project_pk: 1, id: 2 }, body: { name: "n", rules: [] } }), { project_pk: 1, id: 2, name: "n", rules: [] });
   assert.deepEqual(m.buildArgs("collide", { path: { id: 7 }, body: { enabled: true } }), { id__path: 7, enabled: true });
   assert.deepEqual(m.buildArgs("nested", { path: { project_pk: 1 }, body: { name: "n" } }), { project_pk: 1, body: { name: "n" } });
+});
+
+test("rollout segment names are keyed by feature and environment ids, so name tricks can't collide", () => {
+  assert.notEqual(rolloutSegmentName("checkout", "prod__blue", 1, 10), rolloutSegmentName("checkout__prod", "blue", 2, 11));
+  assert.ok(rolloutSegmentName("x".repeat(300), "prod", 7, 9).startsWith("halyard_rollout_7_9__"), "ids survive truncation");
 });

@@ -32,6 +32,7 @@ oauth_config:
       - im:history
       - im:read
       - im:write
+      - reactions:write
 settings:
   event_subscriptions:
     bot_events:

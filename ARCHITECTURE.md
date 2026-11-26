@@ -43,7 +43,8 @@ SQLite tables: `rollouts`, `rollout_events`, `approvals`, `decisions`, `pr_revie
 1. Halyard creates a segment `halyard_rollout_<flag>__<env>` with one `PERCENTAGE_SPLIT` rule.
 2. It attaches that segment to the flag as an override with `enabled: true` (v1 environments: `create_segment_override`; v2-versioned environments: `create_environment_feature_version` with `publish_immediately`).
 3. Every stage change and every rollback only edits the **segment's split value**. Segments aren't versioned, so this is instant in both v1 and v2 environments, and a user included at 5% stays included at 25%.
-4. Rollback = split to 0%.
+4. Rollback = 0%, which is written as a rule that matches nobody (`IS_SET x` and `IS_NOT_SET x`), not a 0% split: Flagsmith matches splits with `hash <= value` and a hash can be 0.
+5. A rollout only starts if the flag is OFF by default and has no other segment or user overrides in that environment, so a rollback really turns it off for everyone.
 
 Halyard refuses to edit any segment that doesn't start with `halyard_rollout_`.
 
@@ -94,13 +95,14 @@ States: `running → waiting → running … → completed`, or `rolled_back`, `
 | Rollback can't fail silently | A rollback is first recorded as `rollback_pending`, then attempted with `ROLLBACK_ATTEMPTS` retries. If it still fails, the rollout **stays live** (never marked rolled back), Slack gets a loud alert with manual steps, nothing can advance it, and every tick retries it before anything else. |
 | Concurrent actions | Every action on a rollout (runner tick, Slack buttons, agent tools, approvals, adopt/revert) runs under a per-rollout lock (`runner/lock.ts`) and re-reads the row. A rollback requested during an in-flight advance runs right after it and wins. Rollouts are evaluated in parallel, each under its own lock. |
 | Slack never blocks a rollout | No Slack call is awaited while a rollout lock is held: status edits, messages and approval cards are posted in the background. Every Slack call is bounded (`SLACK_TIMEOUT_MS`, client: 10s timeout, 2 retries). Approval rows are created before posting, so cards aren't duplicated, and a card that fails to post is re-posted by the next tick. |
-| Split edits | `setSplit` edits the existing condition in place, then reads the segment back. If there isn't exactly one split rule with the expected value, it throws (and rollbacks retry). Halyard never touches a segment without the `halyard_rollout_` prefix. |
+| Split edits | `setSplit` writes the segment's whole rule tree (so rules someone else added are removed) and reads it back; anything but exactly that tree throws, and rollbacks retry. A rollout segment with rules Halyard didn't write is reported as drift. Halyard never touches a segment without the `halyard_rollout_` prefix. |
 | Atomic start | The DB row is written first (`starting`). The override is attached at 0%, and only then is the split raised. Any failure puts the split back to 0% and marks the row `failed`. Rows left in `starting` by a crash are undone by the runner after 2 minutes. |
 | One rollout per flag+env | Partial unique index on `rollouts(flag, environment)` for live states; environment names are normalised through Flagsmith (`prod` → `production`). Tools refuse to guess when a flag is rolling out in more than one environment. |
 | Caching | Flag lists are cached 15s for reads (`FLAGSMITH_CACHE_MS`) and invalidated on every write; safety checks (`startRollout`) read fresh. |
 | Approvals | Executors are registered explicitly (`approvals/registry.ts`); startup fails if any approval kind has none. Slack errors while updating a card never stop the action. A reject that does work (Hold, Revert) and fails is shown on the card. Finished rollouts cancel their open cards. |
 | Metrics | Per flag **and environment** (`STORE_ENVIRONMENT` in the app), so staging errors can't roll back production. |
 | `/events` | Loopback by default; binding anywhere else requires `HALYARD_EVENTS_TOKEN` (constant-time bearer check). Requests with an `Origin` header or a non-JSON body are refused, so pages open in a local browser can't forge events. |
+| Generic Flagsmith access | The agent can read through 31 hand-vetted read tools. Writes need a per-tool policy in `flagsmith/generic.ts` (strict argument schema + a resolver that checks project, environment, flag and segment against live data, failing closed) and a person's approval; the checked arguments are what the card shows and what runs, re-checked under the flag lock at approval. Flags mid-rollout, Halyard segments, other projects, versions, change requests, release pipelines, experiments, metrics, project settings and invites are refused. Rollout start and approved writes share a per-flag lock. |
 | Schema changes | `store/db.ts` adds new columns to existing databases and backfills them. |
 | Slack outages | Posting is best-effort around Flagsmith writes, so a Slack failure never blocks or undoes a rollback. |
 
@@ -109,5 +111,5 @@ States: `running → waiting → running … → completed`, or `rolled_back`, `
 1. **No GitHub Actions.** The LLM proxy runs locally, so Actions couldn't reach it. PR review and cleanup run in the bot, which polls GitHub instead. No public URL and no Codex secrets in CI.
 2. **Metrics come from `/events`.** The app reports per-request results, which makes error-limit rollbacks deterministic for the demo.
 3. **Audit log and identity "why"** use REST and Edge, because the MCP server doesn't expose them.
-4. **Changing a flag for a single user or segment** isn't implemented. The agent says so and links the dashboard.
+4. **Generic Flagsmith writes** are limited to what can be checked from Slack (new flags, variants, new segments, and in non-versioned environments segment overrides and environment defaults). Everything else is refused with a link to the dashboard.
 5. **"Environments differ when the plan says they should match"** isn't implemented: plans have no field for it yet. `compare_environments` answers it on demand.

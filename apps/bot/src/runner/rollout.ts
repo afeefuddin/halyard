@@ -1,4 +1,5 @@
 import { config } from "../config.js";
+import { kvGet, kvSet } from "../store/db.js";
 import { flagsmith } from "../flagsmith/client.js";
 import { backoff, sleep } from "../flagsmith/mcp.js";
 import { logger } from "../log.js";
@@ -7,7 +8,7 @@ import { actions, button, context, md, post, update, type Block } from "../slack
 import { cancelApproval, onReject, registerExecutor, requestApproval } from "../approvals/core.js";
 import { parseDuration, type Metrics, type Rollout, type RolloutPlan } from "../types.js";
 import { parsePlan, savePlan } from "./plans.js";
-import { withRolloutLock } from "./lock.js";
+import { withRolloutLock, withFlagLock } from "./lock.js";
 import { narrate } from "../agent/narrate.js";
 
 const log = logger("runner");
@@ -59,9 +60,13 @@ function hasOpenStageCard(r: Rollout): boolean {
 export function statusBlocks(r: Rollout, headline: string, extra: Block[] = []): Block[] {
   const stages = r.plan.stages.map((s, i) => (i === r.stage_index ? `*[${s}%]*` : i < r.stage_index ? `~${s}%~` : `${s}%`)).join(" → ");
   const live = ["running", "waiting", "paused"].includes(r.state);
+  const caveat = kvGet(`identity_overrides_unknown:${r.id}`)
+    ? [context(":warning: Flagsmith didn't say whether individual users have overrides on this flag; a rollback won't undo those.")]
+    : [];
   return [
     md(`${headline}\n*${r.flag}* in _${r.environment}_ · ${stages}`),
     ...extra,
+    ...caveat,
     ...(live ? [actions(button("Roll back", "rollout_rollback", String(r.id), "danger"), button("Pause", "rollout_pause", String(r.id)))] : []),
     context(`Rollout #${r.id} · state: ${r.state} · owner: ${r.owner ?? "n/a"} · strategy: ${r.plan.strategy}${r.plan.auto_advance ? " · auto-advance" : ""}`),
   ];
@@ -102,7 +107,9 @@ async function setSplitOrAlert(r: Pick<Rollout, "id" | "flag" | "environment" | 
     const link = await flagsmith.dashboardLink(r.flag, r.environment);
     void say(
       `:rotating_light::rotating_light: *I could not ${pct === 0 ? "roll back" : "change"} ${r.flag}* after ${ROLLBACK_ATTEMPTS} tries: ${msg}\n` +
-        `*Do this by hand now:* in <${link}|Flagsmith>, set segment \`halyard_rollout_${r.flag}__${r.environment}\` to ${pct}% (or turn ${r.flag} off). I'll keep retrying every tick.`,
+        (pct === 0
+          ? `*Do this by hand now:* in <${link}|Flagsmith>, open *${r.flag}* in ${r.environment} and turn off or delete the override for segment #${r.segment_id} (a 0% split isn't enough: it still matches some users). I'll keep retrying every tick.`
+          : `*Do this by hand if it matters:* in <${link}|Flagsmith>, set segment #${r.segment_id}'s split to ${pct}%. I'll keep retrying every tick.`),
       { thread_ts: r.slack_ts, channel: r.slack_channel },
     );
   }
@@ -123,25 +130,45 @@ export async function startRollout(planInput: RolloutPlan | Record<string, unkno
   // Canonical names from Flagsmith, so "prod"/"production" and "New_Checkout"/"new_checkout" are one rollout,
   // and metrics/segments use the exact flag name the app reports.
   plan.environment = (await flagsmith.env(plan.environment)).name;
-  const feature = await flagsmith.requireFeature(plan.flag, plan.environment, { fresh: true });
-  plan.flag = feature.name;
-  if (feature.environment_feature_state?.enabled) {
-    throw new Error(`${plan.flag} is already ON for everyone in ${plan.environment}. Turn the environment default off first so the rollout controls who gets it.`);
-  }
-  const r = rollouts.createStarting({ plan, createdBy: actor }); // unique index: one live rollout per flag+env
+  // Under the flag lock: an approved Flagsmith write can't change the default between this check and the row existing.
+  const { feature, r } = await withFlagLock(plan.flag, async () => {
+    const feature = await flagsmith.requireFeature(plan.flag, plan.environment, { fresh: true });
+    plan.flag = feature.name;
+    if (feature.environment_feature_state?.enabled) {
+      throw new Error(`${plan.flag} is already ON for everyone in ${plan.environment}. Turn the environment default off first so the rollout controls who gets it.`);
+    }
+    // A rollback only resets Halyard's own segment, so anything else that targets this flag would stay as it is.
+    const { others, identityOverridesUnknown } = await flagsmith.foreignOverrides(plan.environment, feature);
+    if (others.length) {
+      throw new Error(`${plan.flag} already has overrides in ${plan.environment} (${others.join(", ")}). A rollback wouldn't undo those, so remove them in Flagsmith first.`);
+    }
+    // A scheduled version could have gone live while we looked: read the default once more before committing.
+    const again = await flagsmith.requireFeature(plan.flag, plan.environment, { fresh: true });
+    if (again.environment_feature_state?.enabled) throw new Error(`${plan.flag} was just turned ON for everyone in ${plan.environment}. Turn the default off first.`);
+    const r = rollouts.createStarting({ plan, createdBy: actor });
+    if (identityOverridesUnknown) kvSet(`identity_overrides_unknown:${r.id}`, "1");
+    return { feature, r }; // unique index: one live rollout per flag+env
+  });
   rollouts.update(r.id, { feature_id: feature.id });
   inFlightStarts.add(r.id);
   let segmentId: number | null = null;
   try {
-    const segment = await flagsmith.findOrCreateRolloutSegment(plan.flag, plan.environment);
+    const segment = await flagsmith.findOrCreateRolloutSegment(plan.flag, plan.environment, feature.id);
     segmentId = segment.id;
     rollouts.update(r.id, { segment_id: segment.id });
     const first = plan.stages[0];
     // Override first at 0%, then raise the split: nobody sees the flag until both steps succeeded.
     await flagsmith.setSplit(segment.id, 0);
     await flagsmith.ensureSegmentOverride(plan.environment, feature.id, segment.id);
+    // Last check before anyone is let in: if the default went ON meanwhile, the rollout wouldn't control exposure.
+    if ((await flagsmith.requireFeature(plan.flag, plan.environment, { fresh: true })).environment_feature_state?.enabled) {
+      throw new Error(`${plan.flag} was turned ON for everyone in ${plan.environment} while the rollout was starting.`);
+    }
     const file = savePlan(plan);
     await flagsmith.setSplit(segment.id, first);
+    if ((await flagsmith.requireFeature(plan.flag, plan.environment, { fresh: true })).environment_feature_state?.enabled) {
+      throw new Error(`${plan.flag} was turned ON for everyone in ${plan.environment} while the rollout was starting.`);
+    }
     rollouts.update(r.id, { state: "running", stage_index: 0, stage_started_at: Date.now() });
     rollouts.addEvent({ rolloutId: r.id, type: "started", fromPct: 0, toPct: first, actor, reason: `plan saved to ${file}` });
     activity.log({ actor, action: "rollout_started", target: plan.flag, summary: `Started ${plan.flag} at ${first}% in ${plan.environment}`, evidence: { plan, segmentId: segment.id } });
@@ -275,6 +302,14 @@ async function rollbackLocked(id: number, evidence?: unknown): Promise<string> {
     });
     if (text) await say(text, { thread_ts: p?.ts ?? r.slack_ts, channel: r.slack_channel });
   })().catch((e) => log.warn("rollback summary failed", e));
+  // The segment is off now; make sure nothing else keeps the flag on for everyone.
+  void flagsmith
+    .feature(r.flag, r.environment, { fresh: true })
+    .then((f) => {
+      if (f?.environment_feature_state?.enabled)
+        return say(`:rotating_light: *${r.flag}* is rolled back, but it's still ON by default in ${r.environment}, so everyone still gets it. Turn the default off in Flagsmith now.`, { thread_ts: r.slack_ts, channel: r.slack_channel });
+    })
+    .catch((e) => log.warn("post-rollback check failed", e));
   return `${r.flag} rolled back to 0%`;
 }
 

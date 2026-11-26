@@ -6,8 +6,10 @@ import { findReferences } from "../code/refs.js";
 import { requestApproval } from "../approvals/core.js";
 import { parsePlan, planToYaml, loadPlan } from "../runner/plans.js";
 import { pause, rollback, stagePct } from "../runner/rollout.js";
-import { code, md } from "../slack/post.js";
+import { code, context, md } from "../slack/post.js";
 import type { Tool } from "./llm.js";
+import { mcp } from "../flagsmith/mcp.js";
+import { BLOCKED, POLICIES, READ_ALLOWLIST, checkWrite, describeWrite, readCall } from "../flagsmith/generic.js";
 
 export interface ToolCtx {
   user: string; // slack user id or "halyard"
@@ -310,6 +312,71 @@ tool({
   },
 });
 
+// ======================= GENERIC FLAGSMITH (every MCP tool) =======================
+
+/** How the agent may use a tool: read directly, write via approval, or not at all. */
+const kindOf = (name: string, destructive: boolean) =>
+  READ_ALLOWLIST.has(name) ? "read" : POLICIES[name] ? (destructive ? "write(destructive, needs approval)" : "write(needs approval)") : "unavailable";
+
+const flatArgs = z.record(z.string(), z.unknown()).optional().describe("Arguments exactly as in the tool's input schema (see flagsmith_describe).");
+
+tool({
+  name: "flagsmith_describe",
+  kind: "read",
+  description:
+    "Flagsmith MCP catalogue. With no tool: list every Flagsmith tool (name, read/write, one line). With a tool name: its full description and input schema. Use this before flagsmith_read/flagsmith_write when the specific tools above don't cover the question (change requests, release pipelines, versions, multivariate options, metrics, health events, lifecycle counts, evaluation data, organisation groups/roles/invites, project settings…).",
+  schema: z.object({ tool: z.string().optional(), search: z.string().optional() }),
+  async run({ tool: name, search }) {
+    await mcp.connect();
+    if (name) {
+      const info = mcp.info(name);
+      if (!info) return { error: `No tool "${name}"` };
+      return { name, kind: kindOf(name, info.destructive), description: info.description, input_schema: info.inputSchema, ...(BLOCKED[name] ? { why_unavailable: BLOCKED[name] } : {}) };
+    }
+    const q = search?.toLowerCase();
+    return mcp
+      .catalog()
+      .filter((t) => !q || t.name.includes(q) || t.description.toLowerCase().includes(q))
+      .map((t) => `${kindOf(t.name, t.destructive)} ${t.name}: ${t.description.split("\n")[0].slice(0, 110)}`);
+  },
+});
+
+tool({
+  name: "flagsmith_read",
+  kind: "read",
+  description: `Run any read-only Flagsmith MCP tool (from flagsmith_describe) and return its result. Project id is ${config.flagsmith.projectId}; get environment ids/keys from list_project_environments.`,
+  schema: z.object({ tool: z.string(), args: flatArgs }),
+  async run({ tool: name, args }) {
+    return readCall(name, args ?? {});
+  },
+});
+
+tool({
+  name: "flagsmith_write",
+  kind: "gated",
+  description:
+    "Propose any Flagsmith MCP write (create/update/publish/delete…) as an approval card. Nothing changes until a person approves; then exactly these arguments run. Check the schema with flagsmith_describe first and fill in real ids. Halyard rollout segments are off limits (use the rollout tools). For turning a flag on for users, prefer a rollout plan.",
+  schema: z.object({ tool: z.string(), args: flatArgs, reason: z.string().max(300).describe("Why, in one sentence. Shown on the card as your note.") }),
+  async run({ tool: name, args, reason }, ctx) {
+    const a = args ?? {};
+    const check = await checkWrite(name, a);
+    if (!check.ok) return { error: check.reason };
+    const info = mcp.info(name)!;
+    const approval = await requestApproval({
+      kind: "flagsmith_call",
+      payload: { tool: name, args: check.args }, // the parsed, checked payload is what's shown and what runs
+      // The card's headline and payload come from the checked call, never from the model's wording.
+      summary: describeWrite(name, check.target, info.destructive),
+      requestedBy: ctx.user,
+      threadTs: ctx.threadTs,
+      channel: ctx.channel,
+      details: [md(`Exact call, runs as shown:\n${code(JSON.stringify(check.args, null, 2))}`), context(`Halyard's note: ${reason.replace(/[*_`~<>&|]/g, "")}`)],
+      approveLabel: "Run it",
+    });
+    return { posted_approval: approval.id };
+  },
+});
+
 // ======================= SAFE WRITES (allowed alone: they reduce risk) =======================
 
 tool({
@@ -331,6 +398,24 @@ tool({
   async run({ flag, environment, reason }, ctx) {
     const r = await resolveRollout(flag, environment);
     return { result: await pause(r.id, ctx.user, reason) };
+  },
+});
+
+tool({
+  name: "create_flag",
+  kind: "safe_write",
+  description:
+    "Create a new feature flag in the project. It is created OFF in every environment (Flagsmith flags are project-wide), so no user sees a change. Use only when a person asks for a flag to be created. To turn it on, propose a rollout.",
+  schema: z.object({
+    name: z.string().regex(/^[A-Za-z0-9_.-]{1,150}$/, "letters, digits, _ . - only"),
+    description: z.string().max(500).optional(),
+  }),
+  async run({ name, description }, ctx) {
+    const existing = await flagsmith.feature(name, undefined, { fresh: true });
+    if (existing) return { error: `A flag called "${existing.name}" already exists${existing.is_archived ? " (archived)" : ""}.` };
+    const f = await flagsmith.createFeature(name, description ?? "");
+    activity.log({ actor: ctx.user, action: "create_flag", target: name, summary: `created ${name} (off everywhere)` });
+    return { created: f.name, id: f.id, enabled_in_any_environment: false, link: await flagsmith.dashboardLink(name) };
   },
 });
 

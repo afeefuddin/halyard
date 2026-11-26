@@ -179,6 +179,10 @@ export function kvGet(k: string): string | undefined {
   const row = getDb().prepare("SELECT v FROM kv WHERE k = ?").get(k) as { v: string } | undefined;
   return row?.v;
 }
+/** Set k only if it isn't set yet. Returns true if this call set it. */
+export function kvClaim(k: string, v: string): boolean {
+  return Number(getDb().prepare("INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO NOTHING").run(k, v).changes) === 1;
+}
 export function kvSet(k: string, v: string) {
   getDb().prepare("INSERT INTO kv(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(k, v);
 }

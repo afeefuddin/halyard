@@ -17,6 +17,7 @@ const splits = new Map<number, number>();
 let gate: Promise<void> | null = null; // blocks setSplit on segment 1 while set
 let gateOnce: Promise<void> | null = null; // blocks only the next setSplit on segment 1
 let failAll = false;
+let foreign: string[] = [];
 const fake = flagsmith as unknown as Record<string, unknown>;
 fake.env = async (n?: string) => ({ id: 1, name: !n || n === "prod" ? "production" : n, api_key: "k" });
 fake.requireFeature = async (name: string) => ({ id: 42, name: name.toLowerCase(), environment_feature_state: { enabled: false } });
@@ -31,6 +32,8 @@ fake.setSplit = async (id: number, pct: number) => {
   if (failAll) throw new Error("Flagsmith 503");
   splits.set(id, pct);
 };
+fake.feature = async (name: string) => ({ id: 42, name: name.toLowerCase(), environment_feature_state: { enabled: false } });
+fake.foreignOverrides = async () => ({ others: foreign, identityOverridesUnknown: false });
 fake.ensureSegmentOverride = async () => {};
 fake.auditLog = async () => [];
 fake.dashboardLink = async () => "x";
@@ -67,6 +70,7 @@ setSlackClient({
 
 beforeEach(() => {
   useMemoryDb();
+  foreign = [];
   splits.clear();
   gate = null;
   gateOnce = null;

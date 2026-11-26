@@ -18,9 +18,13 @@ export interface CallOpts {
 
 interface ToolInfo {
   name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
   properties: Record<string, unknown>;
   /** From the server's annotations (GET/PUT/DELETE are idempotent, POST isn't). */
   idempotent: boolean;
+  readOnly: boolean;
+  destructive: boolean;
 }
 
 /** A Flagsmith failure with enough detail for callers to decide what to do. */
@@ -48,7 +52,12 @@ export const backoff = (attempt: number) => RETRY_BASE_MS * 2 ** attempt;
 /** Minimal surface of the MCP SDK client we use (lets tests substitute a fake). */
 export interface McpClientLike {
   listTools(params?: { cursor?: string }): Promise<{
-    tools: { name: string; inputSchema?: { properties?: unknown }; annotations?: { idempotentHint?: boolean; readOnlyHint?: boolean } }[];
+    tools: {
+      name: string;
+      description?: string;
+      inputSchema?: { properties?: unknown; [k: string]: unknown };
+      annotations?: { idempotentHint?: boolean; readOnlyHint?: boolean; destructiveHint?: boolean };
+    }[];
     nextCursor?: string;
   }>;
   callTool(params: { name: string; arguments: Record<string, unknown> }): Promise<{
@@ -97,9 +106,14 @@ export class FlagsmithMcp {
         for (const t of res.tools) {
           tools.set(t.name, {
             name: t.name,
+            description: t.description ?? "",
+            inputSchema: (t.inputSchema ?? {}) as Record<string, unknown>,
             properties: (t.inputSchema?.properties ?? {}) as Record<string, unknown>,
             // Retry only what the server says is safe to repeat; unannotated tools are treated as unsafe.
             idempotent: t.annotations?.idempotentHint === true || t.annotations?.readOnlyHint === true,
+            // Unannotated tools are treated as writes.
+            readOnly: t.annotations?.readOnlyHint === true,
+            destructive: t.annotations?.destructiveHint === true,
           });
         }
         cursor = res.nextCursor;
@@ -138,6 +152,20 @@ export class FlagsmithMcp {
     return this.tools.get(name)?.properties;
   }
 
+  /** Every tool the server offers, for the agent's catalogue. */
+  catalog(): { name: string; readOnly: boolean; destructive: boolean; description: string }[] {
+    return [...this.tools.values()]
+      .map((t) => ({ name: t.name, readOnly: t.readOnly, destructive: t.destructive, description: t.description }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  info(name: string): Omit<ToolInfo, "properties"> | undefined {
+    const t = this.tools.get(name);
+    if (!t) return undefined;
+    const { properties: _p, ...rest } = t;
+    return rest;
+  }
+
   has(name: string): boolean {
     return this.tools.has(name);
   }
@@ -167,6 +195,16 @@ export class FlagsmithMcp {
 
   async call<T = unknown>(name: string, args: ToolArgs = {}, opts: CallOpts = {}): Promise<T> {
     await this.connect();
+    return this.callBuilt<T>(name, this.buildArgs(name, args), opts);
+  }
+
+  /** Call with arguments already in the server's flat shape (as the agent sees the tool's input schema). */
+  async callFlat<T = unknown>(name: string, args: Record<string, unknown>, opts: CallOpts = {}): Promise<T> {
+    await this.connect();
+    return this.callBuilt<T>(name, args, opts);
+  }
+
+  private async callBuilt<T>(name: string, built: Record<string, unknown>, opts: CallOpts): Promise<T> {
     if (!this.tools.has(name)) throw new FlagsmithError(`Flagsmith MCP server has no tool "${name}"`, { tool: name, transient: false });
     const idempotent = this.isIdempotent(name);
     const attempts = idempotent ? Math.max(1, opts.attempts ?? 3) : 1;
@@ -177,7 +215,7 @@ export class FlagsmithMcp {
         log.warn(`retrying ${name} (attempt ${attempt + 1}/${attempts})`);
       }
       try {
-        return await this.callOnce<T>(name, args);
+        return await this.callOnce<T>(name, built);
       } catch (e) {
         last = e;
         if (!isTransient(e)) throw e;
@@ -186,9 +224,8 @@ export class FlagsmithMcp {
     throw last;
   }
 
-  private async callOnce<T>(name: string, args: ToolArgs): Promise<T> {
+  private async callOnce<T>(name: string, built: Record<string, unknown>): Promise<T> {
     await this.connect();
-    const built = this.buildArgs(name, args);
     log.debug(`call ${name}`, built);
     let res: Awaited<ReturnType<McpClientLike["callTool"]>>;
     try {

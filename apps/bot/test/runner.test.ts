@@ -16,6 +16,7 @@ let split = 0;
 let defaultOn = false;
 let failSplitTimes = 0; // next N setSplit calls throw
 let failOverride = false;
+let foreign: string[] = [];
 const fake = flagsmith as unknown as Record<string, unknown>;
 fake.env = async (name?: string) => ({ id: 1, name: name === "prod" || !name ? "production" : name, api_key: "k" });
 fake.requireFeature = async (name: string): Promise<Feature> => ({ id: 42, name, environment_feature_state: { enabled: defaultOn } });
@@ -30,6 +31,8 @@ fake.setSplit = async (_id: number, pct: number) => {
   split = pct;
 };
 fake.getSplit = async () => split;
+fake.feature = async (name: string): Promise<Feature> => ({ id: 42, name, environment_feature_state: { enabled: defaultOn } });
+fake.foreignOverrides = async () => ({ others: foreign, identityOverridesUnknown: false });
 fake.ensureSegmentOverride = async () => {
   if (failOverride) throw new Error("override rejected");
   calls.push("override");
@@ -46,6 +49,7 @@ function traffic(n: number, errorRate: number) {
 
 beforeEach(() => {
   useMemoryDb();
+  foreign = [];
   calls.length = 0;
   split = 0;
   defaultOn = false;
@@ -71,6 +75,13 @@ test("start: refuses when the flag is already on for everyone, and records nothi
   assert.equal(rollouts.latestFor("new_checkout"), undefined, "refused before anything was recorded or changed");
 });
 
+test("start: refuses when other overrides target the flag (a rollback couldn't undo them)", async () => {
+  foreign = ['segment "beta_users"'];
+  await assert.rejects(() => startRollout(plan, "U1"), /already has overrides .*beta_users/);
+  assert.deepEqual(calls, []);
+  assert.equal(rollouts.latestFor("new_checkout"), undefined);
+});
+
 test("start: a failure after the segment exists is undone (split back to 0%, row failed)", async () => {
   failOverride = true;
   await assert.rejects(() => startRollout(plan, "U1"), /override rejected/);
@@ -86,6 +97,19 @@ test("start: only one live rollout per flag+environment, even with two concurren
   const results = await Promise.allSettled([startRollout(plan, "U1"), startRollout({ ...plan, environment: "prod" }, "U2")]);
   assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
   assert.match(String((results.find((r) => r.status === "rejected") as PromiseRejectedResult).reason), /already has a live rollout/);
+});
+
+test("start: if the default goes ON while starting (e.g. a scheduled version), the start is undone", async () => {
+  const realOverride = fake.ensureSegmentOverride;
+  fake.ensureSegmentOverride = async () => {
+    calls.push("override");
+    defaultOn = true; // a version went live right as we attached the override
+  };
+  await assert.rejects(() => startRollout(plan, "U1"), /turned ON for everyone/);
+  fake.ensureSegmentOverride = realOverride;
+  assert.ok(!calls.includes("split:5"), "nobody was let in");
+  assert.equal(split, 0);
+  assert.equal(rollouts.latestFor("new_checkout")!.state, "failed");
 });
 
 test("reconcile: a 'starting' row left by a crash is put back to 0% and marked failed", async () => {
@@ -111,6 +135,18 @@ test("error spike → automatic rollback to 0% and pending approvals cancelled",
   assert.equal(split, 0);
   assert.equal(approvals.pending().length, 0);
   assert.ok(rollouts.events(r.id).some((e) => e.type === "rolled_back" && e.actor === "halyard"));
+});
+
+test("after a rollback, a default that is still ON for everyone is reported loudly", async () => {
+  const posted: string[] = [];
+  const { setSlackClient } = await import("../src/slack/post.js");
+  setSlackClient({ chat: { postMessage: async (m: { text: string }) => (posted.push(m.text), { channel: "C1", ts: "1" }), update: async () => ({}) } } as never);
+  const r = await startRollout(plan, "U1");
+  defaultOn = true; // someone turned the default on mid-rollout
+  await rollback(r.id, "U1", "test");
+  await new Promise((res) => setTimeout(res, 20));
+  assert.ok(posted.some((t) => /still ON by default/.test(t)), posted.join("\n"));
+  setSlackClient(undefined as never);
 });
 
 test("rollback retries through transient Flagsmith failures", async () => {

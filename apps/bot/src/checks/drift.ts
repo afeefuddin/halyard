@@ -7,7 +7,8 @@ export type Drift =
   | { type: "deleted_in_code"; flag: string; refs: CodeRef[] }
   | { type: "missing_in_flagsmith"; flag: string; refs: CodeRef[] }
   | { type: "manual_split_change"; flag: string; rollout: Rollout; expected: number; actual: number }
-  | { type: "default_turned_on"; flag: string; rollout: Rollout };
+  | { type: "default_turned_on"; flag: string; rollout: Rollout }
+  | { type: "segment_rules_changed"; flag: string; rollout: Rollout };
 
 /** Code vs Flagsmith. `seen` = flags Halyard has seen in Flagsmith before (to tell "deleted" from "never created"). */
 export function codeDrift(refs: CodeRef[], features: Feature[], seen: Set<string>): Drift[] {
@@ -48,6 +49,8 @@ export function describe(d: Drift): string {
       return `*${d.flag}* is used in code (${where}) but doesn't exist in Flagsmith. Typo or missed setup?`;
     case "manual_split_change":
       return `*${d.flag}* rollout was changed outside the plan: it's at *${d.actual}%*, the plan says *${d.expected}%* (stage ${d.rollout.stage_index + 1}/${d.rollout.plan.stages.length}).`;
+    case "segment_rules_changed":
+      return `*${d.flag}* rollout segment has rules Halyard didn't write, so the rollout percentage (and a rollback) may not mean what it says. Roll back to reset it, or pause and fix it in Flagsmith.`;
     case "default_turned_on":
       return `*${d.flag}* was turned ON for everyone in ${d.rollout.environment} while rollout #${d.rollout.id} is running, so the rollout no longer controls who gets it.`;
   }

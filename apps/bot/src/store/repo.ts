@@ -36,6 +36,10 @@ export const rollouts = {
       throw e;
     }
   },
+  /** Every segment Halyard has ever used for a rollout (live or not): off limits for generic Flagsmith writes. */
+  segmentIds(): number[] {
+    return (getDb().prepare("SELECT DISTINCT segment_id AS id FROM rollouts WHERE segment_id IS NOT NULL").all() as { id: number }[]).map((r) => r.id);
+  },
   get(id: number): Rollout | undefined {
     const r = getDb().prepare("SELECT * FROM rollouts WHERE id = ?").get(id) as Row | undefined;
     return r ? toRollout(r) : undefined;

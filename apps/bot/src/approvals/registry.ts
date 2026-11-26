@@ -1,6 +1,7 @@
 import { registerRolloutExecutors } from "../runner/rollout.js";
 import { registerCheckExecutors } from "../checks/run.js";
 import { registerCleanupExecutors } from "../github/cleanup.js";
+import { registerFlagsmithCallExecutor } from "../flagsmith/generic.js";
 import { missingExecutors } from "./core.js";
 
 let done = false;
@@ -11,6 +12,7 @@ export function registerAllExecutors() {
   registerRolloutExecutors();
   registerCheckExecutors();
   registerCleanupExecutors();
+  registerFlagsmithCallExecutor();
   const missing = missingExecutors();
   if (missing.length) throw new Error(`No executor registered for approval kinds: ${missing.join(", ")}`);
   done = true;

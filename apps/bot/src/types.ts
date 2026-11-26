@@ -69,6 +69,7 @@ export const APPROVAL_KINDS = [
   "archive_flag",
   "unarchive_flag",
   "adopt_change",
+  "flagsmith_call",
 ] as const;
 export type ApprovalKind = (typeof APPROVAL_KINDS)[number];
 

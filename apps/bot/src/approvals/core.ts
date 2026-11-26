@@ -29,6 +29,7 @@ const KIND_LABEL: Record<ApprovalKind, string> = {
   archive_flag: "Archive flag in Flagsmith",
   unarchive_flag: "Restore flag in Flagsmith",
   adopt_change: "Adopt change made outside the plan",
+  flagsmith_call: "Flagsmith change",
 };
 
 export interface RequestOpts {
@@ -58,6 +59,11 @@ export function cardBlocks(a: Approval, opts: Pick<RequestOpts, "details" | "app
     actions(...buttons),
     context(`Requested by ${a.requested_by} · approval #${a.id} · anyone in this channel can decide`),
   ];
+}
+
+/** A button click is only trusted for the approval whose card it came from (guards against stale cards after a DB restore). */
+export function clickMatchesCard(a: Approval | undefined, container: { message_ts?: string; channel_id?: string } | undefined): boolean {
+  return !!a && !!a.slack_ts && container?.message_ts === a.slack_ts && (!a.slack_channel || container?.channel_id === a.slack_channel);
 }
 
 export async function requestApproval(opts: RequestOpts): Promise<Approval> {

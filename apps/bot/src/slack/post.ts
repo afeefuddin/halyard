@@ -52,6 +52,19 @@ export async function update(channel: string | null | undefined, ts: string | nu
   await bounded(web.chat.update({ channel, ts, text, blocks: blocks as never }), "update");
 }
 
+/** Best-effort emoji reaction (e.g. 👀 while working). Never throws: it's only a hint to the user. */
+export async function react(channel: string | null | undefined, ts: string | null | undefined, name: string, remove = false) {
+  if (!web || !channel || !ts) return;
+  try {
+    const args = { channel, timestamp: ts, name };
+    // Not wrapped in bounded(): callers chain the removal after the add, so they must wait for the real request
+    // (the client's own 10s timeout and 2 retries bound it).
+    await (remove ? web.reactions.remove(args) : web.reactions.add(args));
+  } catch (e) {
+    log.debug(`reaction ${name} failed: ${(e as Error).message}`);
+  }
+}
+
 export async function openModal(triggerId: string, view: Record<string, unknown>) {
   if (!web) throw new Error("Slack not configured");
   await web.views.open({ trigger_id: triggerId, view: view as never });

@@ -34,7 +34,14 @@ export async function collectDrift(): Promise<Drift[]> {
   const byName = new Map(features.map((f) => [f.name, f]));
   for (const r of rollouts.active()) {
     if (r.state === "paused" || !r.segment_id) continue;
-    const split = await flagsmith.getSplit(r.segment_id).catch(() => null);
+    let split: number | null = null;
+    try {
+      split = await flagsmith.getSplit(r.segment_id);
+    } catch (e) {
+      // Only a rule-shape mismatch is drift; a failed read (403/404/outage) is logged, not reported as changed rules.
+      if (/didn't write|percentage-split rules/.test((e as Error).message)) out.push({ type: "segment_rules_changed", flag: r.flag, rollout: r });
+      else log.warn(`couldn't read the rollout segment of ${r.flag}`, e);
+    }
     // Fresh read: this decides whether to pause a rollout.
     const f = await flagsmith.feature(r.flag, r.environment, { fresh: true }).catch(() => byName.get(r.flag));
     out.push(...rolloutDrift(r, split, f?.environment_feature_state?.enabled, stagePct(r)));

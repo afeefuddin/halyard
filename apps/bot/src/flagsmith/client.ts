@@ -78,8 +78,9 @@ function list<T>(x: unknown): T[] {
 }
 
 export const ROLLOUT_SEGMENT_PREFIX = "halyard_rollout_";
-export function rolloutSegmentName(flag: string, env: string) {
-  return `${ROLLOUT_SEGMENT_PREFIX}${flag}__${env}`.slice(0, 200);
+/** Keyed by feature and environment ids (names alone can collide, e.g. "a__b"/"c" vs "a"/"b__c"); names are for humans. */
+export function rolloutSegmentName(flag: string, env: string, featureId: number, envId: number) {
+  return `${ROLLOUT_SEGMENT_PREFIX}${featureId}_${envId}__${flag}__${env}`.slice(0, 200);
 }
 
 export function percentageRules(pct: number): SegmentRule[] {
@@ -90,6 +91,53 @@ export function percentageRules(pct: number): SegmentRule[] {
     },
   ];
 }
+
+/**
+ * Flagsmith matches PERCENTAGE_SPLIT with `hash <= value`, and a hash can be exactly 0, so a 0% split still
+ * matches about 1 in 10,000 identities. "Off" is therefore a rule that can't match anyone: a trait that is both
+ * set and not set.
+ */
+const OFF_PROPERTY = "halyard_rollout_off";
+export function offRules(): SegmentRule[] {
+  return [
+    {
+      type: "ALL",
+      rules: [
+        {
+          type: "ALL",
+          conditions: [
+            { operator: "IS_SET", property: OFF_PROPERTY, value: "1" },
+            { operator: "IS_NOT_SET", property: OFF_PROPERTY, value: "1" },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
+/** The only rule trees Halyard ever writes to a rollout segment. */
+export function rolloutRules(pct: number): SegmentRule[] {
+  return pct <= 0 ? offRules() : percentageRules(pct);
+}
+
+/**
+ * A rule tree reduced to what matters for matching, so a server's serialisation quirks (ids, null → "None",
+ * "25" → "25.0") don't fail verification: a split compares only its number, IS_SET/IS_NOT_SET only their property.
+ */
+function shape(rules: SegmentRule[] | undefined): unknown {
+  return (rules ?? []).map((r) => ({
+    type: r.type,
+    rules: shape(r.rules),
+    conditions: (r.conditions ?? []).map((c) =>
+      c.operator === "PERCENTAGE_SPLIT"
+        ? { operator: c.operator, value: Number(c.value) }
+        : c.operator === "IS_SET" || c.operator === "IS_NOT_SET"
+          ? { operator: c.operator, property: c.property ?? null }
+          : { operator: c.operator, property: c.property ?? null, value: c.value ?? null },
+    ),
+  }));
+}
+const sameShape = (a: SegmentRule[] | undefined, b: SegmentRule[]) => JSON.stringify(shape(a)) === JSON.stringify(shape(b));
 
 /** All PERCENTAGE_SPLIT conditions in a segment (references into seg.rules, so they can be edited in place). */
 export function splitConditions(seg: Segment): SegmentCondition[] {
@@ -104,12 +152,18 @@ export function splitConditions(seg: Segment): SegmentCondition[] {
   return out;
 }
 
-/** The split value, or null if the segment has none. Throws if it has more than one (ambiguous). */
-export function readSplit(seg: Segment): number | null {
+/**
+ * The rollout percentage of a Halyard segment. The whole rule tree must be exactly one Halyard writes
+ * (off, or a single split): anything else means someone changed the segment, and it throws rather than guess.
+ */
+export function readSplit(seg: Segment): number {
+  if (sameShape(seg.rules, offRules())) return 0;
   const conds = splitConditions(seg);
-  if (!conds.length) return null;
   if (conds.length > 1) throw new FlagsmithError(`Segment "${seg.name}" has ${conds.length} percentage-split rules; expected 1`, { transient: false });
-  return Number(conds[0].value);
+  const pct = conds.length ? Number(conds[0].value) : NaN;
+  // A 0% split isn't "off" (it still matches hash 0), and anything else isn't a tree Halyard wrote.
+  if (!(pct > 0) || !sameShape(seg.rules, percentageRules(pct))) throw new FlagsmithError(`Segment "${seg.name}" has rules Halyard didn't write`, { transient: false });
+  return pct;
 }
 
 const FEATURE_CACHE_MS = Number(process.env.FLAGSMITH_CACHE_MS ?? 15_000);
@@ -218,14 +272,15 @@ class FlagsmithClient {
    * Find the rollout segment by name, or create it. Safe to call again after a failure:
    * creates aren't retried automatically, so a retry of the whole step finds the segment by name instead of duplicating it.
    */
-  async findOrCreateRolloutSegment(flag: string, envName: string): Promise<Segment> {
-    const name = rolloutSegmentName(flag, envName);
+  async findOrCreateRolloutSegment(flag: string, envName: string, featureId: number): Promise<Segment> {
+    const env = await this.env(envName);
+    const name = rolloutSegmentName(flag, env.name, featureId, env.id);
     const existing = (await this.segments()).find((s) => s.name === name);
     if (existing) return existing;
     log.info(`creating segment ${name}`);
     const seg = await mcp.call<Segment>("create_project_segment", {
       path: { project_pk: this.projectId },
-      body: { name, rules: percentageRules(0) },
+      body: { name, rules: offRules() },
     });
     this.invalidate();
     return seg;
@@ -234,32 +289,57 @@ class FlagsmithClient {
   /**
    * Set the rollout segment's percentage, then read it back to confirm.
    * Segments aren't versioned, so this is instant in v1 and v2 environments.
-   * Edits the existing condition in place (keeping rule/condition ids) so Flagsmith updates
-   * rather than appends; verification catches it if the server did something else.
+   * Writes the whole rule tree and verifies it reads back exactly; if the server appended instead, it throws.
    */
   async setSplit(segmentId: number, pct: number, opts: { attempts?: number } = {}): Promise<void> {
     const seg = await this.segment(segmentId, opts);
     if (!seg.name.startsWith(ROLLOUT_SEGMENT_PREFIX)) {
       throw new FlagsmithError(`Refusing to modify segment "${seg.name}": not managed by Halyard`, { transient: false });
     }
-    const conds = splitConditions(seg);
-    let rules: SegmentRule[];
-    if (conds.length === 1) {
-      conds[0].value = String(pct);
-      rules = seg.rules;
-    } else {
-      rules = percentageRules(pct); // missing or duplicated: replace with a clean rule set
-    }
+    // Always write the whole tree: any rule someone else added (e.g. "plan = beta") is removed, so 0% really is nobody.
+    const rules = rolloutRules(pct);
     await mcp.call("update_project_segment", { path: { project_pk: this.projectId, id: segmentId }, body: { name: seg.name, rules } }, opts);
     this.invalidate();
-    const after = splitConditions(await this.segment(segmentId, opts)).map((c) => Number(c.value));
-    if (after.length !== 1 || after[0] !== pct) {
-      throw new FlagsmithError(`Split on segment #${segmentId} did not apply: expected [${pct}], Flagsmith has [${after.join(", ")}]`, { transient: true });
+    const after = await this.segment(segmentId, opts);
+    if (!sameShape(after.rules, rules)) {
+      throw new FlagsmithError(`Split on segment #${segmentId} did not apply: expected exactly the ${pct}% rule, Flagsmith has ${JSON.stringify(shape(after.rules)).slice(0, 300)}`, { transient: true });
     }
   }
 
-  async getSplit(segmentId: number): Promise<number | null> {
+  async getSplit(segmentId: number): Promise<number> {
     return readSplit(await this.segment(segmentId));
+  }
+
+  /**
+   * Overrides on a flag in an environment that a Halyard rollback wouldn't undo: segment overrides other than
+   * this rollout's own segment, and identity overrides. Fails closed if the list can't be read completely.
+   */
+  async foreignOverrides(envName: string, feature: Feature): Promise<{ others: string[]; identityOverridesUnknown: boolean }> {
+    const env = await this.env(envName);
+    const ownSegmentName = rolloutSegmentName(feature.name, env.name, feature.id, env.id);
+    const res = await mcp.call<{ results?: { segment: number }[]; next?: string | null }>("list_feature_segments", {
+      query: { environment: env.id, feature: feature.id, page_size: 100 },
+    });
+    if (!res || !Array.isArray(res.results) || res.next) throw new FlagsmithError(`Couldn't read all overrides of ${feature.name}`, { transient: true });
+    const out: string[] = [];
+    for (const o of res.results) {
+      const seg = await this.segment(o.segment);
+      if (seg.name !== ownSegmentName)
+        out.push(seg.name.startsWith(ROLLOUT_SEGMENT_PREFIX) ? `segment "${seg.name}" left by an earlier Halyard rollout: delete that override` : `segment "${seg.name}"`);
+    }
+    // Edge projects often report null here, and Flagsmith exposes no complete list to API keys: say so instead of guessing.
+    if (typeof feature.num_identity_overrides === "number" && feature.num_identity_overrides > 0) out.push(`${feature.num_identity_overrides} user override(s)`);
+    // v2: a published version scheduled for later would replace the live state after the rollout starts.
+    if (env.use_v2_feature_versioning) {
+      const v = await mcp.call<{ results?: { published?: boolean; is_live?: boolean; live_from?: string | null }[]; next?: string | null }>("get_environment_feature_versions", {
+        path: { environment_pk: env.id, feature_pk: feature.id },
+        query: { page_size: 100 },
+      });
+      if (!v || !Array.isArray(v.results) || v.next) throw new FlagsmithError(`Couldn't read all versions of ${feature.name}`, { transient: true });
+      const scheduled = v.results.filter((x) => x.published && !x.is_live && x.live_from && Date.parse(x.live_from) > Date.now());
+      if (scheduled.length) out.push(`a version scheduled for ${scheduled.map((x) => x.live_from).join(", ")}`);
+    }
+    return { others: out, identityOverridesUnknown: typeof feature.num_identity_overrides !== "number" };
   }
 
   /** Attach the rollout segment to the flag with enabled=true. Idempotent: checks for an existing override first. */
@@ -330,8 +410,8 @@ class FlagsmithClient {
 
   /** Management REST API: the MCP server has no audit log tool. */
   async auditLog(opts: { search?: string; environment?: string; sinceIso?: string; limit?: number } = {}) {
-    const url = new URL("/api/v1/audit/", config.flagsmith.apiUrl);
-    url.searchParams.set("project", String(this.projectId));
+    // The global /api/v1/audit/ returns 500 for org API keys; the project-scoped endpoint works.
+    const url = new URL(`/api/v1/projects/${this.projectId}/audit/`, config.flagsmith.apiUrl);
     url.searchParams.set("page_size", String(opts.limit ?? 50));
     if (opts.search) url.searchParams.set("search", opts.search);
     if (opts.environment) url.searchParams.set("environments", String((await this.env(opts.environment)).id));
@@ -369,6 +449,16 @@ class FlagsmithClient {
     return mcp.call<Record<string, unknown>>("get_experiment_results", {
       path: { environment_api_key: env.api_key, experiment_id: experimentId },
     });
+  }
+
+  /** Create a flag, OFF in every environment. POST isn't retried; callers check the name first. */
+  async createFeature(name: string, description = ""): Promise<Feature> {
+    const f = await mcp.call<Feature>("create_feature", {
+      path: { project_pk: this.projectId },
+      body: { name, description, default_enabled: false, type: "STANDARD" },
+    });
+    this.invalidate();
+    return f;
   }
 
   async setArchived(featureId: number, archived: boolean): Promise<void> {

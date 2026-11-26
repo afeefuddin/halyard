@@ -1,7 +1,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { mcp, FlagsmithError, type McpClientLike } from "../src/flagsmith/mcp.js";
-import { flagsmith, percentageRules, type Segment } from "../src/flagsmith/client.js";
+import { flagsmith, offRules, percentageRules, readSplit, type Segment } from "../src/flagsmith/client.js";
 import { authorized } from "../src/http/server.js";
 
 /**
@@ -58,7 +58,7 @@ beforeEach(async () => {
   mcp.connectFn = async () => fakeClient();
 });
 
-test("setSplit edits in place and verifies by reading back", async () => {
+test("setSplit writes the whole rule tree and verifies by reading back", async () => {
   await flagsmith.setSplit(9, 25);
   assert.deepEqual(srv.calls, ["get_project_segment", "update_project_segment", "get_project_segment"]);
   assert.equal(await flagsmith.getSplit(9), 25);
@@ -66,7 +66,7 @@ test("setSplit edits in place and verifies by reading back", async () => {
 
 test("setSplit fails loudly if Flagsmith appended rules instead of replacing them", async () => {
   srv.appendOnUpdate = true;
-  await assert.rejects(() => flagsmith.setSplit(9, 25), /did not apply: expected \[25\], Flagsmith has \[5, 25\]/);
+  await assert.rejects(() => flagsmith.setSplit(9, 25), /did not apply: expected exactly the 25% rule/);
   // getSplit refuses to guess with two split rules
   await assert.rejects(() => flagsmith.getSplit(9), /2 percentage-split rules/);
 });
@@ -111,4 +111,20 @@ test("/events auth: open without a token, exact bearer match with one", () => {
   assert.equal(authorized("Bearer s3cret", "s3cret"), true);
   assert.equal(authorized("Bearer s3cre", "s3cret"), false);
   assert.equal(authorized(undefined, "s3cret"), false);
+});
+
+test("0% is a rule that matches nobody (a 0% split still matches hash 0), and reads back as 0", async () => {
+  await flagsmith.setSplit(9, 0);
+  assert.deepEqual(srv.segment.rules, offRules());
+  assert.ok(!JSON.stringify(srv.segment.rules).includes("PERCENTAGE_SPLIT"), "no split rule left at 0%");
+  assert.equal(await flagsmith.getSplit(9), 0);
+});
+
+test("extra rules on a rollout segment are wiped by the next write, and refused when read", async () => {
+  // someone created/edited the segment with a split OR "plan = beta"
+  srv.segment.rules = [{ type: "ANY", conditions: [{ operator: "PERCENTAGE_SPLIT", property: null, value: "5" }, { operator: "EQUAL", property: "plan", value: "beta" }] }];
+  await assert.rejects(() => flagsmith.getSplit(9), /rules Halyard didn't write/);
+  await flagsmith.setSplit(9, 0);
+  assert.deepEqual(srv.segment.rules, offRules(), "rollback leaves nothing that could still match");
+  assert.equal(readSplit({ id: 1, name: "s", rules: percentageRules(37) }), 37);
 });

@@ -1,6 +1,6 @@
 import { config, enabled, missing } from "./config.js";
 import { logger } from "./log.js";
-import { getDb } from "./store/db.js";
+import { getDb, kvClaim } from "./store/db.js";
 import { mcp } from "./flagsmith/mcp.js";
 import { startHttp } from "./http/server.js";
 import { startScheduler } from "./scheduler.js";
@@ -27,7 +27,11 @@ async function main() {
     const app = createSlackApp();
     await app.start();
     log.info("Slack connected (Socket Mode)");
-    await post(":large_green_circle: Halyard is online. Type `/halyard help` to see what I can do.").catch((e) => log.warn("hello message failed", e));
+    // Introduce ourselves once per database, not on every restart.
+    // Claimed before posting: a crash mid-post means no welcome rather than two.
+    if (kvClaim("welcomed", new Date().toISOString())) {
+      await post(":wave: Hi, I'm Halyard. Type `/halyard help` to see what I can do.").catch((e) => log.warn("hello message failed", e));
+    }
   } else {
     log.warn("Slack not configured: running headless (messages go to this console)");
   }

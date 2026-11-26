@@ -4,7 +4,7 @@
  *   pnpm probe --write    also creates a test segment and changes its split
  */
 import { config, enabled, missing } from "./config.js";
-import { flagsmith, rolloutSegmentName } from "./flagsmith/client.js";
+import { flagsmith } from "./flagsmith/client.js";
 import { mcp } from "./flagsmith/mcp.js";
 import { complete } from "./agent/llm.js";
 import { scanFlagUsages } from "./code/refs.js";
@@ -97,14 +97,14 @@ async function main() {
   if (write) {
     console.log("\nWrite checks (creates segment halyard_rollout_probe__<env>)");
     await check("create segment + set % split + read back", async () => {
-      const seg = await flagsmith.findOrCreateRolloutSegment("probe", envName);
+      const seg = await flagsmith.findOrCreateRolloutSegment("probe", envName, 0);
       await flagsmith.setSplit(seg.id, 5);
       const a = await flagsmith.getSplit(seg.id);
       await flagsmith.setSplit(seg.id, 25);
       const b = await flagsmith.getSplit(seg.id);
       if (a !== 5 || b !== 25) throw new Error(`expected 5 then 25, read ${a} then ${b}`);
       await flagsmith.setSplit(seg.id, 0);
-      return `segment #${seg.id} (${rolloutSegmentName("probe", envName)}) 5% → 25% → 0% OK. Delete it in the dashboard when done.`;
+      return `segment #${seg.id} (${seg.name}) 5% → 25% → 0% OK. Delete it in the dashboard when done.`;
     });
   }
 

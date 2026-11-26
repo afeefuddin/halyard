@@ -2,13 +2,13 @@ import { App, LogLevel } from "@slack/bolt";
 import { config } from "../config.js";
 import { logger } from "../log.js";
 import { approvals, decisions, rollouts, threads } from "../store/repo.js";
-import { cancelApproval, cardBlocks, decide } from "../approvals/core.js";
+import { cancelApproval, clickMatchesCard, decide, requestApproval } from "../approvals/core.js";
 import { runAgent, ROLLOUT_DRAFT_INSTRUCTIONS } from "../agent/loop.js";
 import { parsePlan, planToYaml } from "../runner/plans.js";
 import { pause, resume, rollback, stagePct } from "../runner/rollout.js";
 import { flagsmith } from "../flagsmith/client.js";
 import { checkin, daily } from "../checks/run.js";
-import { code, md, post, setSlackClient, update } from "./post.js";
+import { code, md, post, react, setSlackClient, update } from "./post.js";
 
 const log = logger("slack");
 
@@ -20,10 +20,12 @@ const HELP = `*Halyard* · AI release manager for Flagsmith
 • \`/halyard checkin\`: run the drift check now
 • \`/halyard revisit <flag>\`: forget a Keep/Snooze decision`;
 
-async function answer(question: string, user: string, channel: string, threadTs: string) {
+/** Run the agent on a question. `messageTs` is the message to mark with 👀 while the agent works. */
+async function answer(question: string, user: string, channel: string, threadTs: string, messageTs: string = threadTs) {
   const key = `${channel}:${threadTs}`;
   const history = threads.recent(key);
   threads.add(key, "user", question);
+  const eyes = react(channel, messageTs, "eyes");
   try {
     const res = await runAgent({ prompt: question, history, ctx: { user, channel, threadTs } });
     threads.add(key, "assistant", res.text);
@@ -31,14 +33,16 @@ async function answer(question: string, user: string, channel: string, threadTs:
   } catch (e) {
     log.error("agent failed", e);
     await post(`:warning: I couldn't answer that: ${(e as Error).message}`, { channel, thread_ts: threadTs });
+  } finally {
+    void eyes.then(() => react(channel, messageTs, "eyes", true));
   }
 }
 
-function editModal(approvalId: number, yaml: string) {
+function editModal(approvalId: number, cardTs: string, yaml: string) {
   return {
     type: "modal",
     callback_id: "edit_plan",
-    private_metadata: String(approvalId),
+    private_metadata: `${approvalId}:${cardTs}`,
     title: { type: "plain_text", text: "Edit rollout plan" },
     submit: { type: "plain_text", text: "Save" },
     close: { type: "plain_text", text: "Cancel" },
@@ -76,11 +80,14 @@ export function createSlackApp(): App {
     const root = await post(`:clipboard: <@${command.user_id}> asked for a rollout plan for *${flag}*. Drafting…`, { channel });
     const threadTs = root?.ts ?? null;
     const extra = [envName ? `Target environment: ${envName}.` : "", rest.length ? `Notes from the user: ${rest.join(" ")}` : ""].join(" ");
+    const eyes = react(channel, threadTs, "eyes");
     try {
       const res = await runAgent({ prompt: ROLLOUT_DRAFT_INSTRUCTIONS(flag, extra), ctx: { user: command.user_id, channel, threadTs } });
       await post(res.text, { channel, thread_ts: threadTs });
     } catch (e) {
       await post(`:warning: Couldn't draft a plan: ${(e as Error).message}`, { channel, thread_ts: threadTs });
+    } finally {
+      void eyes.then(() => react(channel, threadTs, "eyes", true));
     }
   });
 
@@ -126,19 +133,27 @@ export function createSlackApp(): App {
   app.event("app_mention", async ({ event }) => {
     const text = (event.text ?? "").replace(/<@[A-Z0-9]+>/g, "").trim();
     if (!text) return;
-    await answer(text, event.user ?? "unknown", event.channel, event.thread_ts ?? event.ts);
+    await answer(text, event.user ?? "unknown", event.channel, event.thread_ts ?? event.ts, event.ts);
   });
 
   app.message(async ({ message }) => {
     const m = message as { channel_type?: string; subtype?: string; bot_id?: string; text?: string; user?: string; channel: string; ts: string; thread_ts?: string };
     if (m.channel_type !== "im" || m.subtype || m.bot_id || !m.text) return;
-    await answer(m.text, m.user ?? "unknown", m.channel, m.thread_ts ?? m.ts);
+    await answer(m.text, m.user ?? "unknown", m.channel, m.thread_ts ?? m.ts, m.ts);
   });
 
   // ---------- approvals ----------
+  /** The approval id in a button is only trusted if the click came from the message that approval was posted as. */
+  const fromItsCard = (id: number, body: unknown): boolean => {
+    const ok = clickMatchesCard(approvals.get(id), (body as { container?: { message_ts?: string; channel_id?: string } }).container);
+    if (!ok) log.warn(`ignored click for approval #${id}: it didn't come from that approval's card`);
+    return ok;
+  };
+
   app.action("approval_approve", async ({ ack, action, body }) => {
     await ack();
     const id = Number((action as { value: string }).value);
+    if (!fromItsCard(id, body)) return;
     const res = await decide(id, "approved", body.user.id);
     if (!res.ok) log.warn(`approve #${id}: ${res.message}`);
   });
@@ -146,21 +161,30 @@ export function createSlackApp(): App {
   app.action("approval_reject", async ({ ack, action, body }) => {
     await ack();
     const id = Number((action as { value: string }).value);
+    if (!fromItsCard(id, body)) return;
     await decide(id, "rejected", body.user.id);
   });
 
   app.action("approval_edit", async ({ ack, action, body, client }) => {
     await ack();
-    const a = approvals.get(Number((action as { value: string }).value));
+    const id = Number((action as { value: string }).value);
+    if (!fromItsCard(id, body)) return;
+    const a = approvals.get(id);
     if (!a || a.status !== "pending" || a.kind !== "start_rollout") return;
     await client.views.open({
       trigger_id: (body as { trigger_id: string }).trigger_id,
-      view: editModal(a.id, planToYaml(parsePlan(a.payload.plan as Record<string, unknown>))) as never,
+      view: editModal(a.id, a.slack_ts!, planToYaml(parsePlan(a.payload.plan as Record<string, unknown>))) as never,
     });
   });
 
   app.view("edit_plan", async ({ ack, view, body }) => {
-    const id = Number(view.private_metadata);
+    // The modal carries the card it was opened from; a reused approval id with a different card is ignored.
+    const [idStr, cardTs] = view.private_metadata.split(":");
+    const id = Number(idStr);
+    if (approvals.get(id)?.slack_ts !== cardTs) {
+      await ack({ response_action: "errors", errors: { plan: "This plan card is no longer current." } });
+      return;
+    }
     const yaml = view.state.values.plan.yaml.value ?? "";
     let plan;
     try {
@@ -172,10 +196,26 @@ export function createSlackApp(): App {
     await ack();
     const a = approvals.get(id);
     if (!a || a.status !== "pending") return;
-    const summary = `Roll out *${plan.flag}* in _${plan.environment}_: ${plan.stages.join("% → ")}%. Edited by <@${body.user.id}>.`;
-    approvals.setPayload(id, { flag: plan.flag, plan }, summary);
-    const updated = approvals.get(id)!;
-    await update(a.slack_channel, a.slack_ts, summary, cardBlocks(updated, { details: [md(code(planToYaml(plan)))], editable: true, rejectLabel: "Cancel" }));
+    // Never change what an existing card approves: cancel it (atomically) and post the edited plan as a new card.
+    if (!approvals.decide(a.id, "cancelled", body.user.id)) return;
+    const replacement = await requestApproval({
+      kind: "start_rollout",
+      payload: { flag: plan.flag, plan },
+      summary: `Roll out *${plan.flag}* in _${plan.environment}_: ${plan.stages.join("% → ")}%. Edited by <@${body.user.id}>.`,
+      details: [md(code(planToYaml(plan)))],
+      requestedBy: `<@${body.user.id}>`,
+      threadTs: a.thread_ts ?? a.slack_ts,
+      channel: a.slack_channel,
+      editable: true,
+      rejectLabel: "Cancel",
+    }).catch((e) => {
+      log.error("couldn't post the edited plan", e);
+      return null;
+    });
+    const note = replacement
+      ? `:pencil2: Replaced by an edited plan from <@${body.user.id}> (see below).`
+      : `:warning: <@${body.user.id}>'s edited plan couldn't be posted, so this card is cancelled. Ask me for the rollout again.`;
+    await update(a.slack_channel, a.slack_ts, note, [md(note)]).catch(() => {});
   });
 
   // ---------- rollout controls (reduce risk: no approval needed) ----------
@@ -205,12 +245,15 @@ export function createSlackApp(): App {
     await ack();
     // The click is the human approval for this one action.
     const featureId = Number((action as { value: string }).value);
-    const a = approvals.pending().find((x) => x.kind === "open_cleanup_pr" && Number(x.payload.driftRestoreFeatureId) === featureId);
+    const clickedTs = (body as { container?: { message_ts?: string } }).container?.message_ts;
+    const a = approvals.pending().find((x) => x.kind === "open_cleanup_pr" && Number(x.payload.driftRestoreFeatureId) === featureId && x.slack_ts === clickedTs);
+    // Only from that card, and only once: claim the card before writing to Flagsmith.
+    if (!a || !fromItsCard(a.id, body) || !approvals.decide(a.id, "cancelled", body.user.id)) return;
     try {
       await flagsmith.setArchived(featureId, false);
-      if (a) await cancelApproval(a, `flag restored in Flagsmith by <@${body.user.id}>`);
+      await update(a.slack_channel, a.slack_ts, "Flag restored", [md(`:white_check_mark: Restored in Flagsmith by <@${body.user.id}>.`)]).catch(() => {});
     } catch (e) {
-      await post(`:warning: Couldn't restore the flag: ${(e as Error).message}`, { thread_ts: a?.slack_ts, channel: a?.slack_channel });
+      await post(`:warning: Couldn't restore the flag: ${(e as Error).message}`, { thread_ts: a.slack_ts, channel: a.slack_channel });
     }
   });
 
