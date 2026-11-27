@@ -253,6 +253,10 @@ export const events = {
     }
   },
   /** Metrics for one flag in one environment (default: FLAGSMITH_DEFAULT_ENV). */
+  /** Event names the app has sent, other than plain requests: the possible success metrics. */
+  successNames(): string[] {
+    return (getDb().prepare("SELECT DISTINCT name FROM events WHERE name != 'request' ORDER BY name").all() as { name: string }[]).map((r) => r.name);
+  },
   metrics(flag: string, opts: { environment?: string; sinceMs?: number; windowMin?: number; successMetric?: string } = {}): Metrics {
     const env = (opts.environment || config.flagsmith.defaultEnvironment).toLowerCase();
     const windowMin = opts.windowMin ?? config.rollout.metricWindowMin;

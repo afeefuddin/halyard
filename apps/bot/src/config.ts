@@ -44,6 +44,8 @@ export const config = {
     baseUrl: str("LLM_BASE_URL"),
     apiKey: str("LLM_API_KEY", "placeholder"),
     model: str("LLM_MODEL"),
+    /** Tried in order when the main model is overloaded or down (comma-separated). */
+    fallbackModels: str("LLM_FALLBACK_MODELS").split(",").map((m) => m.trim()).filter(Boolean),
   },
   repoDir: path.resolve(ROOT_DIR, str("REPO_DIR", ".")),
   codeDirs: str("CODE_DIRS", "apps/sample-store/src").split(",").map((s) => s.trim()).filter(Boolean),

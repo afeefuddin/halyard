@@ -7,6 +7,9 @@ export const chaos = { newCheckoutErrorRate: 0 };
 // Which Flagsmith environment STORE_FLAGSMITH_ENV_KEY belongs to, so Halyard attributes metrics correctly.
 const environment = process.env.STORE_ENVIRONMENT ?? process.env.FLAGSMITH_DEFAULT_ENV ?? "production";
 
+// The flag that switches to the new checkout (override to test with a throwaway flag).
+const FLAG = process.env.STORE_CHECKOUT_FLAG ?? "new_checkout";
+
 export interface CheckoutResult {
   flow: "new" | "legacy";
   ok: boolean;
@@ -27,14 +30,14 @@ function newCheckout(cart: number[]): CheckoutResult {
 
 export async function checkout(userId: string, cart: number[]): Promise<CheckoutResult> {
   const flags = await flagsFor(userId);
-  const enabled = flags.isFeatureEnabled("new_checkout");
+  const enabled = flags.isFeatureEnabled(FLAG);
   try {
     const result = enabled ? newCheckout(cart) : legacyCheckout(cart);
-    track({ user_id: userId, flag: "new_checkout", environment, enabled, ok: true });
-    if (result.completed) track({ user_id: userId, flag: "new_checkout", environment, enabled, name: "checkout_completed" });
+    track({ user_id: userId, flag: FLAG, environment, enabled, ok: true });
+    if (result.completed) track({ user_id: userId, flag: FLAG, environment, enabled, name: "checkout_completed" });
     return result;
   } catch (e) {
-    track({ user_id: userId, flag: "new_checkout", environment, enabled, ok: false });
+    track({ user_id: userId, flag: FLAG, environment, enabled, ok: false });
     throw e;
   }
 }

@@ -11,6 +11,7 @@ import { z } from "zod";
 import { config } from "../config.js";
 import { activity, rollouts } from "../store/repo.js";
 import { registerExecutor } from "../approvals/core.js";
+import { slackName } from "../slack/post.js";
 import { withFlagLock } from "../runner/lock.js";
 import { mcp } from "./mcp.js";
 import { flagsmith, ROLLOUT_SEGMENT_PREFIX, type Environment, type Feature, type Segment } from "./client.js";
@@ -61,8 +62,8 @@ class Refused extends Error {}
 const refuse = (m: string): never => {
   throw new Refused(m);
 };
-/** Names from Flagsmith go into Slack mrkdwn: strip formatting and keep them short so the headline can't mislead. */
-const clean = (s: unknown) => String(s ?? "").replace(/[*_`~<>&|\n\r]/g, "").slice(0, 80);
+/** Names from Flagsmith go into Slack mrkdwn: shown verbatim in a code span, so they can't format or mislead the headline. */
+const clean = slackName;
 
 // ---------- strict argument schemas ----------
 const id = z.number().int().positive();

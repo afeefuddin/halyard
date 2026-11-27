@@ -5,12 +5,13 @@
   "packageManager": "pnpm@10.12.4",
   "scripts": {
     "bot": "pnpm --filter @halyard/bot start",
-    "store": "pnpm --filter @halyard/sample-store start",
+    "shop": "pnpm --filter @halyard/sample-store start",
     "sim": "pnpm --filter @halyard/simulator start --",
     "probe": "pnpm --filter @halyard/bot probe",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm --filter @halyard/bot test",
-    "seed": "pnpm --filter @halyard/bot seed"
+    "seed": "pnpm --filter @halyard/bot seed",
+    "evals": "pnpm --filter @halyard/bot evals --"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

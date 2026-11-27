@@ -6,7 +6,7 @@ import { findReferences } from "../code/refs.js";
 import { requestApproval } from "../approvals/core.js";
 import { parsePlan, planToYaml, loadPlan } from "../runner/plans.js";
 import { pause, rollback, stagePct } from "../runner/rollout.js";
-import { code, context, md } from "../slack/post.js";
+import { code, context, md, plainContext } from "../slack/post.js";
 import type { Tool } from "./llm.js";
 import { mcp } from "../flagsmith/mcp.js";
 import { BLOCKED, POLICIES, READ_ALLOWLIST, checkWrite, describeWrite, readCall } from "../flagsmith/generic.js";
@@ -246,10 +246,22 @@ tool({
   name: "propose_rollout_plan",
   kind: "gated",
   description:
-    "Post a drafted rollout plan for approval. Nothing changes until a person clicks Approve. Plan fields: flag, environment, owner, strategy (gradual|canary|experiment), stages (ascending %, ending at 100), min_time_per_stage (e.g. 30m), auto_advance (default false), rollback_if.error_rate_above (percent), success_metric, stale_after_full_rollout (e.g. 14d).",
+    "Post a drafted rollout plan for approval. Nothing changes until a person clicks Approve. Plan fields: flag, environment, owner, strategy (gradual|canary|experiment), stages (ascending %, ending at 100), min_time_per_stage (e.g. 30m), auto_advance (default false), rollback_if.error_rate_above (percent), success_metric (an event name the app sends, e.g. checkout_completed; omit if unsure), stale_after_full_rollout (e.g. 14d). owner defaults to the person asking.",
   schema: z.object({ plan: z.record(z.string(), z.unknown()), rationale: z.string().describe("One or two sentences on why this plan fits the flag") }),
   async run({ plan, rationale }, ctx) {
-    const p = parsePlan(plan);
+    const notes: string[] = [];
+    const draft = { ...plan };
+    // A made-up owner or metric would sit on the card looking real: fill in the requester, drop unknown metrics.
+    if (ctx.user !== "halyard" && (typeof draft.owner !== "string" || /^(requester|user|me|you|unknown|tbd|n\/a|the requester)?$/i.test(draft.owner.trim())))
+      draft.owner = `<@${ctx.user}>`;
+    if (draft.success_metric !== undefined) {
+      const known = events.successNames();
+      if (!known.includes(String(draft.success_metric))) {
+        notes.push(`Dropped success_metric "${String(draft.success_metric)}": the app has never sent an event by that name (known: ${known.join(", ") || "none yet"}).`);
+        delete draft.success_metric;
+      }
+    }
+    const p = parsePlan(draft);
     const a = await requestApproval({
       kind: "start_rollout",
       payload: { flag: p.flag, plan: p },
@@ -261,7 +273,7 @@ tool({
       editable: true,
       rejectLabel: "Cancel",
     });
-    return { posted_approval: a.id, note: "Approval card posted. Tell the user briefly; do not repeat the plan." };
+    return { posted_approval: a.id, note: ["Approval card posted; the user can see it. Do not describe or repeat it.", ...notes].join(" ") };
   },
 });
 
@@ -269,7 +281,7 @@ tool({
   name: "propose_action",
   kind: "gated",
   description:
-    "Ask for approval before a change that adds risk. kinds: advance_stage (move a running rollout to its next stage), open_cleanup_pr (remove a flag from code, keeping the 'on' or 'off' path), archive_flag (archive in Flagsmith after its code is gone). Nothing happens until a person approves.",
+    "Ask for approval before a change that adds risk. kinds: advance_stage (move a running rollout to its next stage), open_cleanup_pr (remove a flag from code, keeping the 'on' or 'off' path), archive_flag (archive in Flagsmith: hides it in every environment and can be undone; this is how a flag is deleted from Slack). Nothing happens until a person approves.",
   schema: z.object({
     kind: z.enum(["advance_stage", "open_cleanup_pr", "archive_flag"]),
     flag: z.string(),
@@ -367,10 +379,10 @@ tool({
       payload: { tool: name, args: check.args }, // the parsed, checked payload is what's shown and what runs
       // The card's headline and payload come from the checked call, never from the model's wording.
       summary: describeWrite(name, check.target, info.destructive),
-      requestedBy: ctx.user,
+      requestedBy: ctx.user === "halyard" ? "halyard" : `<@${ctx.user}>`,
       threadTs: ctx.threadTs,
       channel: ctx.channel,
-      details: [md(`Exact call, runs as shown:\n${code(JSON.stringify(check.args, null, 2))}`), context(`Halyard's note: ${reason.replace(/[*_`~<>&|]/g, "")}`)],
+      details: [md(`Exact call, runs as shown:\n${code(JSON.stringify(check.args, null, 2))}`), plainContext(`Halyard's note: ${reason}`)],
       approveLabel: "Run it",
     });
     return { posted_approval: approval.id };

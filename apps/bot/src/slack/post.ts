@@ -73,6 +73,29 @@ export async function openModal(triggerId: string, view: Record<string, unknown>
 // ---------- block helpers ----------
 export const md = (text: string): Block => ({ type: "section", text: { type: "mrkdwn", text: text.slice(0, 2900) } });
 export const context = (text: string): Block => ({ type: "context", elements: [{ type: "mrkdwn", text: text.slice(0, 2900) }] });
+/**
+ * Models write Markdown; Slack reads mrkdwn. Convert the parts that differ (bold, links, headings),
+ * leaving code blocks and inline code alone.
+ */
+export function toMrkdwn(text: string): string {
+  return text
+    .split(/(```[\s\S]*?```|`[^`\n]*`)/)
+    .map((part, i) =>
+      i % 2
+        ? part
+        : part
+            .replace(/\*\*(.+?)\*\*/g, "*$1*")
+            .replace(/__(.+?)__/g, "*$1*")
+            .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, "<$2|$1>")
+            .replace(/^#{1,6}\s+(.+)$/gm, "*$1*"),
+    )
+    .join("");
+}
+
+/** Text shown exactly as written: no mrkdwn formatting, links or mentions (for wording that came from the model). */
+export const plainContext = (text: string): Block => ({ type: "context", elements: [{ type: "plain_text", text: text.slice(0, 2900), emoji: true }] });
+/** A Flagsmith name inside mrkdwn, shown verbatim (underscores and all) and unable to format the text around it. */
+export const slackName = (s: unknown) => "`" + String(s ?? "").replace(/[`\n\r]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 80) + "`";
 export const divider = (): Block => ({ type: "divider" });
 export function button(text: string, actionId: string, value: string, style?: "primary" | "danger"): Block {
   return { type: "button", text: { type: "plain_text", text }, action_id: actionId, value, ...(style ? { style } : {}) };

@@ -22,6 +22,15 @@ export function missingExecutors(): ApprovalKind[] {
   return APPROVAL_KINDS.filter((k) => !executors.has(k));
 }
 
+/** Kinds whose executor doesn't post its own message: confirm in the card's thread so the person sees it finished. */
+const ACK_KINDS = new Set<ApprovalKind>(["archive_flag", "unarchive_flag", "flagsmith_call"]);
+
+/** A new thread message (not just a card edit) so the result notifies the people in the thread. */
+async function ack(a: Approval, text: string) {
+  if (!a.slack_channel) return;
+  await post(text, { channel: a.slack_channel, thread_ts: a.thread_ts ?? a.slack_ts }).catch((e) => log.warn(`ack #${a.id} failed`, e));
+}
+
 const KIND_LABEL: Record<ApprovalKind, string> = {
   start_rollout: "Start rollout",
   advance_stage: "Next rollout stage",
@@ -133,12 +142,14 @@ export async function decide(id: number, decision: "approved" | "rejected", user
     approvals.finish(id, "done", result);
     activity.log({ actor: "halyard", action: a.kind, target: String(a.payload.flag ?? ""), summary: result, approvalId: id, approvedBy: user, evidence: a.payload });
     await updateCard(a, result, decidedBlocks(a, `:white_check_mark: Approved by <@${user}> · ${result}`));
+    if (ACK_KINDS.has(a.kind)) await ack(a, `:white_check_mark: Done: ${result}.`);
     return { ok: true, message: result };
   } catch (e) {
     const msg = (e as Error).message;
     log.error(`#${id} ${a.kind} failed`, e);
     approvals.finish(id, "failed", msg);
     await updateCard(a, `Failed: ${msg}`, decidedBlocks(a, `:warning: Approved by <@${user}>, but it failed: ${msg}`));
+    await ack(a, `:warning: *${KIND_LABEL[a.kind]}* failed: ${msg}`);
     return { ok: false, message: msg };
   }
 }

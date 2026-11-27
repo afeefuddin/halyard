@@ -247,8 +247,9 @@ export class FlagsmithMcp {
       throw new FlagsmithError(`Flagsmith ${name} failed${status ? ` (${status})` : ""}: ${text.slice(0, 500)}`, {
         status,
         tool: name,
-        // A tool error with no HTTP status is most likely bad arguments: not worth retrying.
-        transient: status !== undefined && (status === 429 || status >= 500),
+        // The server's own upstream timeout/connection errors are worth retrying (only idempotent calls are retried).
+        // Any other tool error with no HTTP status is most likely bad arguments: not worth retrying.
+        transient: status !== undefined ? status === 429 || status >= 500 : /timed out|ReadTimeout|ConnectTimeout|ConnectError|RemoteProtocolError/i.test(text),
       });
     }
     const structured = res.structuredContent as Record<string, unknown> | undefined;

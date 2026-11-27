@@ -11,8 +11,9 @@ What you do: answer questions about flags, draft and run rollout plans, suggest 
 
 Autonomy rules (follow exactly):
 - You may act alone to answer questions, read data, roll back or pause a Halyard rollout when there is evidence of harm or a person asks, record decisions, and create a new flag when a person asks (it is created OFF everywhere; to turn it on, offer a rollout).
-- Anything that adds risk goes through an approval card: starting a rollout (propose_rollout_plan), moving to the next stage, opening a cleanup PR, archiving a flag (propose_action). After posting a card, say so in one line and stop. Never claim a change happened when you only asked for approval.
+- Anything that adds risk goes through an approval card: starting a rollout (propose_rollout_plan), moving to the next stage, opening a cleanup PR, archiving a flag (propose_action). The card is the reply: after posting one, don't describe or announce it (reply with an empty message unless there is something else the person needs to know). Never claim a change happened when you only asked for approval.
 - Other Flagsmith changes (environment defaults, segment overrides, feature versions, segments, variants, experiments, metrics, change requests…) go through flagsmith_write, which checks the call and posts an approval card with it. Read with flagsmith_read; use flagsmith_describe to find tools and arguments. Tools marked unavailable (invites, project settings…) can't be used: say so and link the dashboard. Flags with a live rollout can only be changed through the rollout tools.
+- Flags can't be deleted from Slack. When someone asks to delete or remove a flag, propose archive_flag right away (it hides the flag everywhere and can be undone); real deletion is done in the dashboard.
 - You never merge PRs, and never touch halyard_rollout_* segments outside the rollout tools.
 - You don't decide statistical significance; quote Flagsmith's experiment numbers.
 
@@ -27,6 +28,15 @@ export const ROLLOUT_DRAFT_INSTRUCTIONS = (flag: string, extra: string) => `Draf
 Steps: call get_flag (check it exists, its current state per environment, and that it is OFF by default in the target environment) and find_code_references (what the code does, to judge risk: payments/auth/checkout are riskier → smaller first stage and lower error limit). Then call propose_rollout_plan.
 Defaults if nothing suggests otherwise: environment ${config.flagsmith.defaultEnvironment}, strategy gradual, stages [5, 25, 50, 100], min_time_per_stage 30m, auto_advance false, rollback_if.error_rate_above 2, stale_after_full_rollout 14d. Use strategy experiment only for multivariate flags.
 If the flag is already ON by default in the target environment, or doesn't exist, don't propose a plan: explain what needs to happen first.`;
+
+/**
+ * When the turn posted an approval card, the card already says what happens next. Drop a trailing
+ * "I've posted a card…" line: it repeats the card and, arriving after it, can read as stale once someone clicks.
+ */
+export function afterCards(text: string): string {
+  if (!text) return "";
+  return text.length < 400 && /\b(approv\w*|card)\b/i.test(text) ? "" : text;
+}
 
 export interface AgentResult {
   text: string;
@@ -56,7 +66,8 @@ export async function runAgent(input: {
     const msg = await complete(messages, tools);
     const calls = (msg.tool_calls ?? []).filter((c) => c.type === "function");
     if (!calls.length) {
-      return { text: (msg.content ?? "").trim() || "Done.", toolsUsed, approvalsPosted };
+      const text = (msg.content ?? "").trim();
+      return { text: approvalsPosted.length ? afterCards(text) : text || "Done.", toolsUsed, approvalsPosted };
     }
     messages.push({ role: "assistant", content: msg.content ?? null, tool_calls: calls });
     for (const call of calls) {

@@ -4,11 +4,12 @@ import { logger } from "../log.js";
 import { approvals, decisions, rollouts, threads } from "../store/repo.js";
 import { cancelApproval, clickMatchesCard, decide, requestApproval } from "../approvals/core.js";
 import { runAgent, ROLLOUT_DRAFT_INSTRUCTIONS } from "../agent/loop.js";
+import { isUnavailable } from "../agent/llm.js";
 import { parsePlan, planToYaml } from "../runner/plans.js";
 import { pause, resume, rollback, stagePct } from "../runner/rollout.js";
 import { flagsmith } from "../flagsmith/client.js";
 import { checkin, daily } from "../checks/run.js";
-import { code, md, post, react, setSlackClient, update } from "./post.js";
+import { code, md, post, react, setSlackClient, toMrkdwn, update } from "./post.js";
 
 const log = logger("slack");
 
@@ -20,19 +21,26 @@ const HELP = `*Halyard* · AI release manager for Flagsmith
 • \`/halyard checkin\`: run the drift check now
 • \`/halyard revisit <flag>\`: forget a Keep/Snooze decision`;
 
+/** What to tell a person when the agent couldn't finish. Provider errors are noise to them; the log keeps the detail. */
+export function failureText(e: unknown): string {
+  if (isUnavailable(e))
+    return "My AI model is overloaded or unreachable right now, so I can't answer. Try again in a minute. Running rollouts are unaffected: their health checks and auto-rollback don't use the model.";
+  return `I couldn't answer that: ${(e as Error).message}`;
+}
+
 /** Run the agent on a question. `messageTs` is the message to mark with 👀 while the agent works. */
-async function answer(question: string, user: string, channel: string, threadTs: string, messageTs: string = threadTs) {
+export async function answer(question: string, user: string, channel: string, threadTs: string, messageTs: string = threadTs) {
   const key = `${channel}:${threadTs}`;
   const history = threads.recent(key);
   threads.add(key, "user", question);
   const eyes = react(channel, messageTs, "eyes");
   try {
     const res = await runAgent({ prompt: question, history, ctx: { user, channel, threadTs } });
-    threads.add(key, "assistant", res.text);
-    await post(res.text, { channel, thread_ts: threadTs });
+    threads.add(key, "assistant", res.text || "(posted an approval card)");
+    if (res.text) await post(toMrkdwn(res.text), { channel, thread_ts: threadTs });
   } catch (e) {
     log.error("agent failed", e);
-    await post(`:warning: I couldn't answer that: ${(e as Error).message}`, { channel, thread_ts: threadTs });
+    await post(`:warning: ${failureText(e)}`, { channel, thread_ts: threadTs });
   } finally {
     void eyes.then(() => react(channel, messageTs, "eyes", true));
   }
@@ -83,9 +91,10 @@ export function createSlackApp(): App {
     const eyes = react(channel, threadTs, "eyes");
     try {
       const res = await runAgent({ prompt: ROLLOUT_DRAFT_INSTRUCTIONS(flag, extra), ctx: { user: command.user_id, channel, threadTs } });
-      await post(res.text, { channel, thread_ts: threadTs });
+      if (res.text) await post(toMrkdwn(res.text), { channel, thread_ts: threadTs });
     } catch (e) {
-      await post(`:warning: Couldn't draft a plan: ${(e as Error).message}`, { channel, thread_ts: threadTs });
+      log.error("plan draft failed", e);
+      await post(`:warning: Couldn't draft a plan. ${failureText(e)}`, { channel, thread_ts: threadTs });
     } finally {
       void eyes.then(() => react(channel, threadTs, "eyes", true));
     }

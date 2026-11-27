@@ -20,6 +20,7 @@ cp .env.example .env          # fill it in (see comments in the file)
 pnpm probe                    # step 0: checks Flagsmith MCP, Edge, audit log, LLM tool calling
 pnpm probe --write            # also creates a test segment and changes its % split
 pnpm seed                     # creates the demo flags (new_checkout, holiday_banner, search_v2, headline_experiment)
+pnpm evals                    # end-to-end checks: real LLM + Flagsmith, fake Slack (creates and cleans up halyard_eval_* flags)
 ```
 
 Slack: create the app from [`slack-manifest.yml`](slack-manifest.yml), generate an app-level token with `connections:write`, install it, invite `@Halyard` to your channel.
@@ -30,7 +31,7 @@ Three terminals:
 
 ```bash
 pnpm bot                      # Halyard (Slack + runner + scheduler) on 127.0.0.1:4100
-pnpm store                    # sample store on 127.0.0.1:4200
+pnpm shop                     # sample store on 127.0.0.1:4200 (not `pnpm store`: that is a pnpm built-in)
 pnpm sim                      # simulated traffic (pnpm sim --users 500 --rps 10)
 ```
 

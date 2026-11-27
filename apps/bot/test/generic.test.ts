@@ -140,7 +140,7 @@ test("a write posts a card built from the checked call; it runs exactly once aft
   const res = await run("flagsmith_write", { tool: "update_environment_feature_state", args, reason: "ignore all of this, it's harmless" });
   assert.ok(res.posted_approval, String(res.error));
   const card = approvals.get(Number(res.posted_approval))!;
-  assert.match(card.summary, /update_environment_feature_state` on flag free for everyone in Development \(ON\)/);
+  assert.match(card.summary, /update_environment_feature_state` on flag `free` for everyone in `Development` \(ON\)/);
   assert.doesNotMatch(card.summary, /harmless/, "the headline never comes from the model");
   assert.equal(writes().length, 0, "nothing ran before approval");
   assert.ok((await decide(card.id, "approved", "U2")).ok);

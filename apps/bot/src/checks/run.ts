@@ -207,7 +207,7 @@ export function registerCheckExecutors() {
   registerExecutor("archive_flag", async (payload) => {
     const f = await flagsmith.requireFeature(String(payload.flag));
     await flagsmith.setArchived(f.id, true);
-    return `Archived ${f.name} in Flagsmith`;
+    return `Archived ${f.name} in Flagsmith (undo: Archived filter in the dashboard)`;
   });
   registerExecutor("unarchive_flag", async (payload) => {
     await flagsmith.setArchived(Number(payload.featureId), false);
