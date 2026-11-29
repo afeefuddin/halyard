@@ -12,7 +12,8 @@
     "test": "pnpm --filter @halyard/bot test",
     "seed": "pnpm --filter @halyard/bot seed",
     "evals": "pnpm --filter @halyard/bot evals --",
-    "who": "pnpm --filter @halyard/sample-store who --"
+    "who": "pnpm --filter @halyard/sample-store who --",
+    "configure": "pnpm --filter @halyard/bot configure"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

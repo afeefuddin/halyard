@@ -8,7 +8,8 @@
     "test": "SLACK_TIMEOUT_MS=1000 SLACK_CHANNEL_ID=C1 HALYARD_PORT=0 DB_PATH=:memory: FLAGSMITH_RETRY_BASE_MS=1 FLAGSMITH_PROJECT_ID=1 LOG_LEVEL=error ROLLOUT_MIN_SAMPLES=10 REPO_DIR=data/test-repo NODE_NO_WARNINGS=1 node --import tsx --test test/*.test.ts",
     "typecheck": "tsc -p .",
     "seed": "NODE_NO_WARNINGS=1 tsx --env-file-if-exists=../../.env src/seed.ts",
-    "evals": "NODE_NO_WARNINGS=1 LOG_LEVEL=warn tsx --env-file-if-exists=../../.env src/evals.ts"
+    "evals": "NODE_NO_WARNINGS=1 LOG_LEVEL=warn tsx --env-file-if-exists=../../.env src/evals.ts",
+    "configure": "NODE_NO_WARNINGS=1 tsx src/setup.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
