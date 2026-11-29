@@ -296,6 +296,61 @@ export const events = {
   },
 };
 
+// ---------- identities reported by the app ----------
+export interface IncomingIdentity {
+  identifier: string;
+  name?: string | null;
+  traits?: Record<string, string | number | boolean>;
+}
+export interface KnownIdentity {
+  identifier: string;
+  name: string | null;
+  traits: Record<string, string | number | boolean>;
+}
+const traitValue = (v: unknown) => typeof v === "string" || typeof v === "number" || typeof v === "boolean";
+export const identities = {
+  upsert(list: IncomingIdentity[]): number {
+    const stmt = getDb().prepare(
+      `INSERT INTO identities(identifier, name, traits_json, updated_at) VALUES(?,?,?,?)
+       ON CONFLICT(identifier) DO UPDATE SET name = excluded.name, traits_json = excluded.traits_json, updated_at = excluded.updated_at`,
+    );
+    let n = 0;
+    getDb().exec("BEGIN");
+    try {
+      for (const i of list) {
+        if (!i || typeof i.identifier !== "string" || !i.identifier || i.identifier.length > 200) continue;
+        const traits = Object.fromEntries(Object.entries(i.traits ?? {}).filter(([k, v]) => k.length <= 100 && traitValue(v)).slice(0, 50));
+        const name = typeof i.name === "string" && i.name.trim() ? i.name.trim().slice(0, 100) : null;
+        stmt.run(i.identifier, name, JSON.stringify(traits), now());
+        n++;
+      }
+      getDb().exec("COMMIT");
+    } catch (err) {
+      getDb().exec("ROLLBACK");
+      throw err;
+    }
+    return n;
+  },
+  /** Every identity the app has reported, most recently seen first. */
+  all(limit = 2000): KnownIdentity[] {
+    const rows = getDb().prepare("SELECT identifier, name, traits_json FROM identities ORDER BY updated_at DESC LIMIT ?").all(limit) as {
+      identifier: string;
+      name: string | null;
+      traits_json: string;
+    }[];
+    return rows.map((r) => ({ identifier: r.identifier, name: r.name, traits: JSON.parse(r.traits_json) }));
+  },
+  /** By exact identifier first, then by display name (case-insensitive). */
+  find(identifierOrName: string): KnownIdentity | undefined {
+    const db = getDb();
+    const row = (db.prepare("SELECT identifier, name, traits_json FROM identities WHERE identifier = ?").get(identifierOrName) ??
+      db.prepare("SELECT identifier, name, traits_json FROM identities WHERE name = ? COLLATE NOCASE ORDER BY identifier LIMIT 1").get(identifierOrName.trim())) as
+      | { identifier: string; name: string | null; traits_json: string }
+      | undefined;
+    return row && { identifier: row.identifier, name: row.name, traits: JSON.parse(row.traits_json) };
+  },
+};
+
 // ---------- slack thread memory ----------
 export const threads = {
   add(key: string, role: "user" | "assistant", content: string) {

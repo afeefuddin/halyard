@@ -5,7 +5,7 @@
  *   pnpm sim inject 0.3           make 30% of NEW checkout requests fail
  *   pnpm sim heal                 stop failures
  */
-const STORE = process.env.STORE_URL ?? `http://127.0.0.1:${process.env.STORE_PORT ?? 4200}`;
+const STORE = process.env.STORE_URL ?? `http://${process.env.STORE_HOST ?? "127.0.0.1"}:${process.env.STORE_PORT ?? 4200}`;
 const args = process.argv.slice(2);
 const opt = (name: string, d: number) => {
   const i = args.indexOf(`--${name}`);

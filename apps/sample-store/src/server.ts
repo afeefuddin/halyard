@@ -5,6 +5,9 @@ import { storeHtml, viewFor } from "./pages.js";
 const HTML = "text/html; charset=utf-8";
 
 const PORT = Number(process.env.STORE_PORT ?? 4200);
+// Loopback by default. Set STORE_HOST (e.g. your Tailscale IP) to open it from other devices;
+// note /admin/errors (error injection) has no auth, so only bind to networks you trust.
+const HOST = process.env.STORE_HOST ?? "127.0.0.1";
 
 function send(res: http.ServerResponse, status: number, body: unknown, type = "application/json") {
   res.writeHead(status, { "Content-Type": type });
@@ -46,4 +49,4 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, "127.0.0.1", () => console.log(`[store] http://127.0.0.1:${PORT}  open /?user=user-1 (try other numbers for other shoppers)`));
+server.listen(PORT, HOST, () => console.log(`[store] http://${HOST}:${PORT}  open /?user=user-1 (try other numbers for other shoppers)`));

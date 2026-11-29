@@ -2,7 +2,7 @@ import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { config } from "../config.js";
 import { logger } from "../log.js";
-import { events, rollouts, type IncomingEvent } from "../store/repo.js";
+import { events, identities, rollouts, type IncomingEvent, type IncomingIdentity } from "../store/repo.js";
 import { stagePct } from "../runner/rollout.js";
 
 const log = logger("http");
@@ -38,7 +38,8 @@ export function authorized(header: string | undefined, token: string): boolean {
 }
 
 /**
- * Receives traffic events from the app (sample store) so the runner can compute error rates.
+ * Receives traffic events from the app (sample store) so the runner can compute error rates,
+ * and the app's identities (name + traits) so identity lookups use the same targeting.
  * Loopback by default. Listening anywhere else requires HALYARD_EVENTS_TOKEN, because forged
  * events could trigger (or suppress) rollbacks.
  */
@@ -60,6 +61,12 @@ export function startHttp(): http.Server {
         const list = (Array.isArray(body) ? body : [body]).filter((e) => e && e.user_id && e.flag);
         events.insert(list);
         return json(res, 202, { accepted: list.length });
+      }
+      if (req.method === "POST" && url.pathname === "/identities") {
+        // Who each user is (name + the traits the app evaluates flags with), so "why does Priya see X?" matches the app.
+        if (!String(req.headers["content-type"] ?? "").startsWith("application/json")) return json(res, 415, { error: "use Content-Type: application/json" });
+        const body = JSON.parse(await readBody(req)) as IncomingIdentity | IncomingIdentity[];
+        return json(res, 202, { accepted: identities.upsert(Array.isArray(body) ? body : [body]) });
       }
       if (req.method === "GET" && url.pathname === "/rollouts") {
         return json(

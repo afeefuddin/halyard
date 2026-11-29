@@ -126,6 +126,14 @@ CREATE TABLE IF NOT EXISTS kv (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS identities (
+  identifier TEXT PRIMARY KEY,    -- as the app sends it to Flagsmith, e.g. user-2
+  name TEXT,                      -- display name, so people can ask about "Priya"
+  traits_json TEXT NOT NULL,      -- the traits the app evaluates flags with
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS identities_name ON identities(name COLLATE NOCASE);
 `;
 
 /** Columns added after the first schema; applied to existing databases. */
