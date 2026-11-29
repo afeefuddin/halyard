@@ -3,7 +3,7 @@ import { flagsFor } from "./flags.js";
 export async function homePage(userId: string) {
   const flags = await flagsFor(userId);
 
-  const banner = flags.isFeatureEnabled("holiday_banner") ? String(flags.getFeatureValue("holiday_banner") ?? "Happy holidays!") : null;
+  const banner = null;
 
   // Old search was replaced long ago; this flag has been ON for everyone for months.
   let search: string;
