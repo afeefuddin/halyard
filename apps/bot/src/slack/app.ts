@@ -28,12 +28,12 @@ export function failureText(e: unknown): string {
   return `I couldn't answer that: ${(e as Error).message}`;
 }
 
-/** Run the agent on a question. `messageTs` is the message to mark with 👀 while the agent works. */
+/** Run the agent on a question. `messageTs` gets a 👀 as soon as it arrives, kept as a "seen it" marker. */
 export async function answer(question: string, user: string, channel: string, threadTs: string, messageTs: string = threadTs) {
+  void react(channel, messageTs, "eyes"); // first thing, before any work
   const key = `${channel}:${threadTs}`;
   const history = threads.recent(key);
   threads.add(key, "user", question);
-  const eyes = react(channel, messageTs, "eyes");
   try {
     const res = await runAgent({ prompt: question, history, ctx: { user, channel, threadTs } });
     threads.add(key, "assistant", res.text || "(posted an approval card)");
@@ -41,8 +41,6 @@ export async function answer(question: string, user: string, channel: string, th
   } catch (e) {
     log.error("agent failed", e);
     await post(`:warning: ${failureText(e)}`, { channel, thread_ts: threadTs });
-  } finally {
-    void eyes.then(() => react(channel, messageTs, "eyes", true));
   }
 }
 
@@ -88,15 +86,13 @@ export function createSlackApp(): App {
     const root = await post(`:clipboard: <@${command.user_id}> asked for a rollout plan for *${flag}*. Drafting…`, { channel });
     const threadTs = root?.ts ?? null;
     const extra = [envName ? `Target environment: ${envName}.` : "", rest.length ? `Notes from the user: ${rest.join(" ")}` : ""].join(" ");
-    const eyes = react(channel, threadTs, "eyes");
+    void react(channel, threadTs, "eyes");
     try {
       const res = await runAgent({ prompt: ROLLOUT_DRAFT_INSTRUCTIONS(flag, extra), ctx: { user: command.user_id, channel, threadTs } });
       if (res.text) await post(toMrkdwn(res.text), { channel, thread_ts: threadTs });
     } catch (e) {
       log.error("plan draft failed", e);
       await post(`:warning: Couldn't draft a plan. ${failureText(e)}`, { channel, thread_ts: threadTs });
-    } finally {
-      void eyes.then(() => react(channel, threadTs, "eyes", true));
     }
   });
 

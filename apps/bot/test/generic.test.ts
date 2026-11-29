@@ -23,6 +23,7 @@ const TOOLS = [
   ro("list_project_features"),
   ro("list_project_segments"),
   ro("list_feature_segments"),
+  ro("get_environment_feature_versions"),
   ro("list_project_change_requests"),
   ro("list_secret_admin_things"), // annotated read-only by the server but not vetted by us
   { ...rw("publish_environment_feature_version"), annotations: { readOnlyHint: true } }, // a write the server mislabels
@@ -47,6 +48,8 @@ const ENVS = [
 const stateId = (feature: number, env: number) => feature * 10 + (env === 10 ? 0 : 100);
 let calls: { name: string; args: Record<string, unknown> }[] = [];
 let writeGate: Promise<void> | null = null; // holds the next write call open
+let existingOverrides: number[] = []; // segment ids list_feature_segments reports
+let versions: { published?: boolean; is_live?: boolean; live_from?: string | null }[] = [];
 
 function fakeClient(): McpClientLike {
   return {
@@ -65,7 +68,7 @@ function fakeClient(): McpClientLike {
             results: [100, 200].map((id) => ({
               id,
               name: id === 100 ? "managed" : "free",
-              environment_feature_state: env ? { id: stateId(id, env), enabled: false } : null,
+              environment_feature_state: env ? { id: stateId(id, env), enabled: true, feature_state_value: "Holiday sale" } : null,
             })),
           });
         }
@@ -76,7 +79,9 @@ function fakeClient(): McpClientLike {
           return seg ? ok(seg) : { isError: true, content: [{ type: "text", text: "HTTP error 404: Not found" }] };
         }
         case "list_feature_segments":
-          return ok({ results: [] });
+          return ok({ results: existingOverrides.map((segment) => ({ segment })) });
+        case "get_environment_feature_versions":
+          return ok({ results: versions });
         case "list_project_change_requests":
           return ok({ results: [{ id: 1, title: "Enable dark mode" }] });
         default:
@@ -94,7 +99,7 @@ function fakeClient(): McpClientLike {
 
 const ctx = { user: "U1", channel: null, threadTs: null };
 const run = async (name: string, args: unknown) => (await runTool(name, JSON.stringify(args), ctx)) as Record<string, unknown>;
-const writes = () => calls.filter((c) => !c.name.startsWith("list_"));
+const writes = () => calls.filter((c) => !c.name.startsWith("list_") && !c.name.startsWith("get_"));
 const propose = (tool: string, args: Record<string, unknown>) => run("flagsmith_write", { tool, args, reason: "because" });
 
 function liveRollout(flag: string, environment: string, segmentId?: number) {
@@ -109,6 +114,8 @@ function liveRollout(flag: string, environment: string, segmentId?: number) {
 beforeEach(async () => {
   useMemoryDb();
   calls = [];
+  existingOverrides = [];
+  versions = [];
   await mcp.reset();
   mcp.connectFn = async () => fakeClient();
   flagsmith.invalidate();
@@ -269,7 +276,81 @@ test("round 3 #4: conditions that read other segments or flags ($.…) are refus
 
 test("round 3 #5/#6: PUTs that drop fields, metrics, and v2 direct writes are refused before a card", async () => {
   assert.match(String((await propose("update_project_segment", { project_pk: 1, id__path: 8, name: "beta_users", rules })).error), /dashboard/);
-  assert.match(String((await propose("update_environment_feature_state", { environment_api_key: "v2key", id__path: 2200, feature: 200, enabled: true })).error), /feature versioning/);
-  assert.match(String((await propose("create_segment_override", override(8, { environment_api_key: "v2key" }))).error), /feature versioning/);
   assert.equal(approvals.pending().length, 0);
+});
+
+test("v2: turning a flag off for everyone is published as a version that keeps its value", async () => {
+  const res = await propose("update_environment_feature_state", { environment_api_key: "v2key", id__path: stateId(200, 12), feature: 200, enabled: false });
+  assert.ok(res.posted_approval, String(res.error));
+  const card = approvals.get(Number(res.posted_approval))!;
+  assert.match(card.summary, /free.*everyone in .*Staging.*OFF, published as a new version/);
+  assert.equal(writes().length, 0, "nothing runs before approval");
+  assert.ok((await decide(card.id, "approved", "U2")).ok);
+  assert.deepEqual(writes(), [
+    {
+      name: "create_environment_feature_version",
+      args: {
+        environment_pk: 12,
+        feature_pk: 200,
+        feature_states_to_update: [{ feature_segment: null, enabled: false, feature_state_value: { type: "unicode", string_value: "Holiday sale" } }],
+        publish_immediately: true,
+      },
+    },
+  ]);
+});
+
+test("v2: a new value for everyone is sent typed; mid-rollout flags, wrong ids and scheduled versions are refused", async () => {
+  const res = await propose("update_environment_feature_state", { environment_api_key: "v2key", id__path: stateId(200, 12), feature: 200, enabled: true, feature_state_value: 42 });
+  assert.ok(res.posted_approval, String(res.error));
+  assert.ok((await decide(Number(res.posted_approval), "approved", "U2")).ok);
+  assert.deepEqual((writes()[0].args.feature_states_to_update as unknown[])[0], { feature_segment: null, enabled: true, feature_state_value: { type: "int", integer_value: 42 } });
+
+  liveRollout("managed", "Staging");
+  assert.match(String((await propose("update_environment_feature_state", { environment_api_key: "v2key", id__path: stateId(100, 12), feature: 100, enabled: true })).error), /live Halyard rollout/);
+  assert.match(String((await propose("update_environment_feature_state", { environment_api_key: "v2key", id__path: stateId(200, 12), feature: 100, enabled: true })).error), /feature doesn't match/);
+  versions = [{ published: true, is_live: false, live_from: new Date(Date.now() + 86400e3).toISOString() }];
+  assert.match(String((await propose("update_environment_feature_state", { environment_api_key: "v2key", id__path: stateId(200, 12), feature: 200, enabled: false })).error), /scheduled/);
+});
+
+test("v2: a segment override is approved as a card, then published as a version holding only that override", async () => {
+  const args = override(8, { environment_api_key: "v2key", feature_state_value: { type: "unicode", string_value: "Diwali sale" } });
+  const res = await propose("create_segment_override", args);
+  assert.ok(res.posted_approval, String(res.error));
+  const card = approvals.get(Number(res.posted_approval))!;
+  assert.match(card.summary, /beta_users.*Staging.*published as a new version/);
+  assert.equal(writes().length, 0, "nothing runs before approval");
+  assert.ok((await decide(card.id, "approved", "U2")).ok);
+  assert.deepEqual(writes(), [
+    {
+      name: "create_environment_feature_version",
+      args: {
+        environment_pk: 12,
+        feature_pk: 200,
+        feature_states_to_create: [{ enabled: true, feature_state_value: { type: "unicode", string_value: "Diwali sale" }, feature_segment: { segment: 8 } }],
+        publish_immediately: true,
+      },
+    },
+  ]);
+  assert.equal((await decide(card.id, "approved", "U3")).ok, false, "a second click doesn't publish twice");
+  assert.equal(writes().length, 1);
+});
+
+test("v2: refused when the segment already overrides the flag, a later version is scheduled, or it's a rollout segment", async () => {
+  existingOverrides = [8];
+  assert.match(String((await propose("create_segment_override", override(8, { environment_api_key: "v2key" }))).error), /already has an override/);
+  existingOverrides = [];
+  versions = [{ published: true, is_live: false, live_from: new Date(Date.now() + 86400e3).toISOString() }];
+  assert.match(String((await propose("create_segment_override", override(8, { environment_api_key: "v2key" }))).error), /scheduled/);
+  versions = [];
+  assert.match(String((await propose("create_segment_override", override(7, { environment_api_key: "v2key" }))).error), /rollout segment/);
+  assert.equal(approvals.pending().length, 0);
+});
+
+test("v2: the check runs again at approval: an override added meanwhile stops the publish", async () => {
+  const res = await propose("create_segment_override", override(8, { environment_api_key: "v2key" }));
+  assert.ok(res.posted_approval);
+  existingOverrides = [8];
+  const d = await decide(Number(res.posted_approval), "approved", "U2");
+  assert.equal(d.ok, false);
+  assert.equal(writes().filter((w) => w.name === "create_environment_feature_version").length, 0);
 });

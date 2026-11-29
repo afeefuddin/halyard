@@ -15,6 +15,14 @@ See [PLAN.md](PLAN.md) for the product and [ARCHITECTURE.md](ARCHITECTURE.md) fo
 ## Setup
 
 ```bash
+./setup.sh
+```
+
+It checks Node and pnpm, installs dependencies and walks you through `.env`: it finds your Flagsmith project and environments from the API key, lists your LLM's models, checks the Slack and GitHub credentials, then offers to run the probe and create the demo flags. Re-run just the questions with `pnpm run configure` (Enter keeps each current value).
+
+By hand instead:
+
+```bash
 pnpm install
 cp .env.example .env          # fill it in (see comments in the file)
 pnpm probe                    # step 0: checks Flagsmith MCP, Edge, audit log, LLM tool calling
@@ -34,12 +42,15 @@ pnpm bot                      # Halyard (Slack + runner + scheduler) on 127.0.0.
 pnpm shop                     # sample store on 127.0.0.1:4200 (not `pnpm store`: that is a pnpm built-in)
                               #   open /?user=user-1 (user-2, user-3… are other shoppers)
 pnpm who                      # which shoppers currently get the new checkout (for filming)
+pnpm who holiday_banner       # any flag: shoppers grouped by what they see
 pnpm sim                      # simulated traffic (pnpm sim --users 500 --rps 10)
 ```
 
 Tests: `pnpm test` · Typecheck: `pnpm typecheck`
 
 ## Demo script (~3 min)
+
+Shoppers have fixed traits, shown on the account pill, so segments target the same people every run: Sam (`user-1`) US/free, Priya (`user-2`) IN/pro, Leo (`user-3`) US/pro, Maya (`user-4`) IN/free (full table in `apps/sample-store/src/shoppers.ts`). The store reports each shopper's name and traits to Halyard (`POST /identities`), so you can ask about "Priya" and get the same answer the store shows.
 
 Use `TIME_SCALE=60` in `.env` so a plan's `30m` stage takes 30 seconds, and `ROLLOUT_MIN_SAMPLES=20`.
 

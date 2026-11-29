@@ -5,8 +5,10 @@
 // and loosely typed values are rejected) and a resolver that works out, from live Flagsmith data, exactly which
 // project, environment, flag and segment the call touches, refusing anything it can't resolve. The parsed,
 // checked arguments are what gets sent. The same check runs again under the flag lock when a person approves,
-// and the call runs once. Everything else (versions, change requests, release pipelines, experiments, project
-// settings, invites…) is refused with a pointer to the dashboard.
+// and the call runs once. Everything else (raw versions, change requests, release pipelines, experiments, project
+// settings, invites…) is refused with a pointer to the dashboard. One translation: in a versioned (v2)
+// environment, a segment override or an environment-default change is published as a new version holding only
+// that change, the same way rollouts attach their own segment.
 import { z } from "zod";
 import { config } from "../config.js";
 import { activity, rollouts } from "../store/repo.js";
@@ -110,12 +112,6 @@ function ourProject(v: number, field: string) {
 async function envByKey(key: string): Promise<Environment> {
   return (await flagsmith.environments()).find((x) => x.api_key === key) ?? refuse(`That environment key isn't in project ${config.flagsmith.projectId}.`);
 }
-/** Flagsmith rejects direct state/override writes in v2 (versioned) environments; say so before posting a card. */
-function notVersioned(env: Environment): Environment {
-  if (env.use_v2_feature_versioning)
-    refuse(`${clean(env.name)} uses feature versioning, where this change has to be made as a new version. Do it in the Flagsmith dashboard.`);
-  return env;
-}
 async function featureById(fid: number): Promise<Feature> {
   return (await flagsmith.features(undefined, { includeArchived: true, fresh: true })).find((x) => x.id === fid) ?? refuse(`Flag ${fid} isn't in project ${config.flagsmith.projectId}.`);
 }
@@ -142,11 +138,54 @@ async function plainSegment(sid: number): Promise<Segment> {
   return seg!;
 }
 
+/** In a versioned environment: refuse if a version is scheduled to go live later (it would replace this change). */
+async function noScheduledVersion(env: Environment, f: Feature) {
+  const versions = await mcp.call<{ results?: { published?: boolean; is_live?: boolean; live_from?: string | null }[]; next?: string | null }>(
+    "get_environment_feature_versions",
+    { path: { environment_pk: env.id, feature_pk: f.id }, query: { page_size: 100 } },
+  );
+  if (!versions || !Array.isArray(versions.results) || versions.next) refuse(`Couldn't read the versions of ${clean(f.name)}, so this won't run.`);
+  if (versions.results!.some((v) => v.published && !v.is_live && v.live_from && Date.parse(v.live_from) > Date.now()))
+    refuse(`${clean(f.name)} has a version scheduled to go live later in ${clean(env.name)}; it would replace this change. Do it in the Flagsmith dashboard.`);
+}
+
+/** Flagsmith's typed value object for a plain value (a version update must always carry the value). */
+function typedValue(v: unknown) {
+  if (typeof v === "boolean") return { type: "bool", boolean_value: v };
+  if (typeof v === "number" && Number.isInteger(v)) return { type: "int", integer_value: v };
+  return { type: "unicode", string_value: v === null || v === undefined ? null : String(v) };
+}
+
+/** In a versioned environment: refuse if this segment already overrides the flag, or a later version is scheduled. */
+async function versionedOverrideIsSafe(env: Environment, f: Feature, seg: Segment) {
+  const overrides = await mcp.call<{ results?: { segment: number }[]; next?: string | null }>("list_feature_segments", {
+    query: { environment: env.id, feature: f.id, page_size: 100 },
+  });
+  if (!overrides || !Array.isArray(overrides.results) || overrides.next) refuse(`Couldn't read all overrides of ${clean(f.name)}, so this won't run.`);
+  if (overrides.results!.some((o) => o.segment === seg.id))
+    refuse(`${clean(f.name)} already has an override for ${clean(seg.name)} in ${clean(env.name)}. Change or remove it in the Flagsmith dashboard.`);
+  await noScheduledVersion(env, f);
+}
+
+/** The environment default a feature-state id belongs to; anything else is refused. */
+async function environmentDefault(env: Environment, stateId: number, feature: number): Promise<Feature> {
+  const owner = (await flagsmith.features(env.name, { includeArchived: true, fresh: true })).find((f) => f.environment_feature_state?.id === stateId);
+  if (!owner) refuse(`Feature state ${stateId} isn't an environment default in ${clean(env.name)}.`);
+  if (owner!.id !== feature) refuse("feature doesn't match the feature state.");
+  return owner!;
+}
+
 interface Policy {
   schema: z.ZodType;
   check: (a: never) => Promise<Target>;
+  /** How an approved call runs, when it isn't the tool itself with the checked arguments. */
+  run?: (a: never) => Promise<unknown>;
 }
-const policy = <S extends z.ZodType>(schema: S, check: (a: z.infer<S>) => Promise<Target>): Policy => ({ schema, check: check as Policy["check"] });
+const policy = <S extends z.ZodType>(schema: S, check: (a: z.infer<S>) => Promise<Target>, run?: (a: z.infer<S>) => Promise<unknown>): Policy => ({
+  schema,
+  check: check as Policy["check"],
+  run: run as Policy["run"],
+});
 
 /** Tools the agent may never use, with the reason it gives. */
 export const BLOCKED: Record<string, string> = {
@@ -154,7 +193,8 @@ export const BLOCKED: Record<string, string> = {
   update_project: "Project-wide settings (SDK visibility, Edge migration, approvals…) are out of scope.",
   delete_feature_segment: "It takes only an override id, which can't be checked safely.",
   update_feature_state: "It takes only a feature-state id. Use update_environment_feature_state.",
-  create_environment_feature_version: "Feature versions replace the live snapshot, which can't be fully checked from Slack.",
+  create_environment_feature_version:
+    "Raw feature versions replace the live snapshot, which can't be fully checked from Slack. In versioned environments use create_segment_override (segment override) or update_environment_feature_state (default on/off or value): Halyard publishes them as a version itself.",
   create_environment_feature_version_state: "Feature versions can't be fully checked from Slack.",
   update_environment_feature_version_state: "Feature versions can't be fully checked from Slack.",
   publish_environment_feature_version: "Publishing a version replaces the live snapshot, which can't be fully checked from Slack.",
@@ -222,23 +262,61 @@ export const POLICIES: Record<string, Policy> = {
     }),
     async (a) => {
       if (a.feature !== undefined && a.feature !== a.feature_pk) refuse("feature and feature_pk disagree.");
-      const env = notVersioned(await envByKey(a.environment_api_key));
+      const env = await envByKey(a.environment_api_key);
       const f = await featureById(a.feature_pk);
       notManaged(f, env);
       const seg = await plainSegment(a.feature_segment.segment);
-      return { scope: `flag ${clean(f.name)} for segment ${clean(seg.name)} in ${clean(env.name)} (${a.enabled ? "ON" : "OFF"})`, flag: f.name };
+      if (env.use_v2_feature_versioning) await versionedOverrideIsSafe(env, f, seg);
+      const how = env.use_v2_feature_versioning ? ", published as a new version" : "";
+      return { scope: `flag ${clean(f.name)} for segment ${clean(seg.name)} in ${clean(env.name)} (${a.enabled ? "ON" : "OFF"}${how})`, flag: f.name };
+    },
+    async (a) => {
+      const env = await envByKey(a.environment_api_key);
+      if (!env.use_v2_feature_versioning) return mcp.callFlat("create_segment_override", a, { attempts: 1 });
+      // v2: direct override writes are rejected; a new version that only adds this override is the equivalent.
+      return mcp.call(
+        "create_environment_feature_version",
+        {
+          path: { environment_pk: env.id, feature_pk: a.feature_pk },
+          body: {
+            feature_states_to_create: [{ enabled: a.enabled, feature_state_value: a.feature_state_value, feature_segment: a.feature_segment }],
+            publish_immediately: true,
+          },
+        },
+        { attempts: 1 },
+      );
     },
   ),
   update_environment_feature_state: policy(
     z.strictObject({ environment_api_key: envKey, id__path: id, feature: id, enabled: z.boolean(), feature_state_value: stateValue.optional() }),
     async (a) => {
-      const env = notVersioned(await envByKey(a.environment_api_key));
+      const env = await envByKey(a.environment_api_key);
       // Resolve the state id to its flag ourselves: it must be this flag's environment default in this environment.
-      const owner = (await flagsmith.features(env.name, { includeArchived: true, fresh: true })).find((f) => f.environment_feature_state?.id === a.id__path);
-      if (!owner) refuse(`Feature state ${a.id__path} isn't an environment default in ${clean(env.name)}.`);
-      if (owner!.id !== a.feature) refuse("feature doesn't match the feature state.");
-      notManaged(owner!, env);
-      return { scope: `flag ${clean(owner!.name)} for everyone in ${clean(env.name)} (${a.enabled ? "ON" : "OFF"})`, flag: owner!.name };
+      const owner = await environmentDefault(env, a.id__path, a.feature);
+      notManaged(owner, env);
+      if (env.use_v2_feature_versioning) await noScheduledVersion(env, owner);
+      const value = a.feature_state_value === undefined ? "" : `, value ${JSON.stringify(a.feature_state_value)}`;
+      const how = env.use_v2_feature_versioning ? ", published as a new version" : "";
+      return { scope: `flag ${clean(owner.name)} for everyone in ${clean(env.name)} (${a.enabled ? "ON" : "OFF"}${value}${how})`, flag: owner.name };
+    },
+    async (a) => {
+      const env = await envByKey(a.environment_api_key);
+      if (!env.use_v2_feature_versioning) return mcp.callFlat("update_environment_feature_state", a, { attempts: 1 });
+      // v2: a new version that only updates the environment default. A version update must carry the value,
+      // so an on/off-only change resends the current value unchanged.
+      const owner = await environmentDefault(env, a.id__path, a.feature);
+      const value = a.feature_state_value !== undefined ? a.feature_state_value : owner.environment_feature_state?.feature_state_value;
+      return mcp.call(
+        "create_environment_feature_version",
+        {
+          path: { environment_pk: env.id, feature_pk: a.feature },
+          body: {
+            feature_states_to_update: [{ feature_segment: null, enabled: a.enabled, feature_state_value: typedValue(value) }],
+            publish_immediately: true,
+          },
+        },
+        { attempts: 1 },
+      );
     },
   ),
 };
@@ -290,7 +368,8 @@ async function runApproved(tool: string, args: Args, approvedBy: string): Promis
   const go = async () => {
     const check = await checkWrite(tool, args); // final check inside the lock
     if (!check.ok) throw new Error(check.reason);
-    const res = await mcp.callFlat(tool, check.args, { attempts: 1 });
+    const custom = POLICIES[tool]?.run;
+    const res = custom ? await custom(check.args as never) : await mcp.callFlat(tool, check.args, { attempts: 1 });
     flagsmith.invalidate();
     activity.log({ actor: approvedBy, action: "flagsmith_call", target: tool, summary: `${tool} on ${check.target.scope}: ${JSON.stringify(check.args).slice(0, 300)}` });
     const createdId = res && typeof res === "object" && "id" in res ? ` (id ${String((res as { id: unknown }).id)})` : "";

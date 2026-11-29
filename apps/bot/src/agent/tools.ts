@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { config } from "../config.js";
 import { flagsmith, ROLLOUT_SEGMENT_PREFIX, type Feature } from "../flagsmith/client.js";
-import { activity, approvals, decisions, events, rollouts } from "../store/repo.js";
+import { activity, approvals, decisions, events, identities, rollouts } from "../store/repo.js";
 import { findReferences } from "../code/refs.js";
 import { requestApproval } from "../approvals/core.js";
 import { parsePlan, planToYaml, loadPlan } from "../runner/plans.js";
@@ -113,23 +113,82 @@ tool({
 });
 
 tool({
+  name: "who_gets_flag",
+  kind: "read",
+  description:
+    "List which users get a flag (ON/OFF, value, and why), by evaluating every user the app has reported to Halyard with their traits. Use for 'who gets X', 'list the users who see X', 'how many users have X'. Flagsmith itself can't export this list; this covers the users Halyard knows about.",
+  schema: z.object({
+    flag: z.string(),
+    environment: envArg,
+    show: z.enum(["on", "off", "all"]).optional().describe("Which users to list (default: on)"),
+  }),
+  async run({ flag, environment, show }) {
+    const people = identities.all();
+    if (!people.length) return { error: "The app hasn't reported any users to Halyard yet (it does on each visit or checkout)." };
+    const rows: { identifier: string; name?: string; traits: Record<string, unknown>; on: boolean; value: unknown; reason: string }[] = [];
+    let failed = 0;
+    for (let i = 0; i < people.length; i += 25) {
+      const batch = await Promise.all(
+        people.slice(i, i + 25).map(async (p) => {
+          try {
+            const f = (await flagsmith.identityFlags(env(environment), p.identifier, p.traits)).find((x) => x.feature.name === flag);
+            return f ? { identifier: p.identifier, name: p.name ?? undefined, traits: p.traits, on: f.enabled, value: f.feature_state_value, reason: f.reason ?? "unknown" } : null;
+          } catch {
+            failed++;
+            return null;
+          }
+        }),
+      );
+      for (const r of batch) if (r) rows.push(r);
+    }
+    if (!rows.length) return { error: failed ? `Couldn't evaluate ${flag} for any user (${failed} lookups failed).` : `No flag named ${flag} in ${env(environment)}.` };
+    const on = rows.filter((r) => r.on);
+    const byReason: Record<string, number> = {};
+    for (const r of on) byReason[r.reason] = (byReason[r.reason] ?? 0) + 1;
+    const want = show ?? "on";
+    const listed = (want === "on" ? on : want === "off" ? rows.filter((r) => !r.on) : rows).sort((a, b) =>
+      a.identifier.localeCompare(b.identifier, undefined, { numeric: true }),
+    );
+    return {
+      flag,
+      environment: env(environment),
+      users_checked: rows.length,
+      on: on.length,
+      off: rows.length - on.length,
+      on_by_reason: byReason,
+      lookups_failed: failed || undefined,
+      users: listed.slice(0, 60).map((r) => ({ id: r.identifier, name: r.name, on: r.on, value: r.value ?? undefined, reason: r.reason, traits: r.traits })),
+      more_not_listed: listed.length > 60 ? listed.length - 60 : undefined,
+      note: "Covers users the app has reported to Halyard, evaluated live by Flagsmith with their traits. Say this when giving totals.",
+    };
+  },
+});
+
+tool({
   name: "get_identity_flags",
   kind: "read",
   description:
-    "Which flags a specific user gets and WHY (reason: identity override, segment match, or environment default). Use for 'what does user X see' and 'why doesn't user X see Y'. Pass traits if the user mentions them.",
+    "Which flags a specific user gets and WHY (reason: identity override, segment match, or environment default). Use for 'what does user X see' and 'why doesn't user X see Y'. Accepts the app's user id or a person's name (e.g. 'Priya'); the traits the app reported for them (country, plan…) are used automatically. Only pass traits to try a what-if.",
   schema: z.object({
-    identifier: z.string().describe("The user's identifier as used in the app, e.g. user id or email"),
+    identifier: z.string().describe("The user's identifier as used in the app (e.g. user-2, an email) or their name (e.g. Priya)"),
     environment: envArg,
     flag: z.string().optional().describe("Only return this flag"),
-    traits: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+    traits: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe("What-if traits; overrides the reported ones"),
   }),
   async run({ identifier, environment, flag, traits }) {
-    const flags = await flagsmith.identityFlags(env(environment), identifier, traits);
+    // The app reports each user's name and traits (POST /identities), so evaluate with what the app evaluates with.
+    const known = identities.find(identifier);
+    const id = known?.identifier ?? identifier;
+    const usedTraits = { ...(known?.traits ?? {}), ...(traits ?? {}) };
+    const flags = await flagsmith.identityFlags(env(environment), id, usedTraits);
     const rows = flags
       .filter((f) => !flag || f.feature.name === flag)
       .map((f) => ({ flag: f.feature.name, enabled: f.enabled, value: f.feature_state_value, variant: f.variant ?? undefined, reason: f.reason ?? "unknown" }));
     return {
-      identifier,
+      identifier: id,
+      name: known?.name ?? undefined,
+      traits: usedTraits,
+      traits_source: known ? (traits ? "reported by the app, with what-if overrides" : "reported by the app") : traits ? "given in the question" : "none known (segments on traits won't match)",
       environment: env(environment),
       flags: rows,
       how_to_read_reason:

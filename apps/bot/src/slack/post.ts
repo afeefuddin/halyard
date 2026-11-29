@@ -52,16 +52,20 @@ export async function update(channel: string | null | undefined, ts: string | nu
   await bounded(web.chat.update({ channel, ts, text, blocks: blocks as never }), "update");
 }
 
-/** Best-effort emoji reaction (e.g. 👀 while working). Never throws: it's only a hint to the user. */
+let reactionWarned = false;
+/** Best-effort emoji reaction (👀 when a message arrives). Never throws: it's only a hint to the user. */
 export async function react(channel: string | null | undefined, ts: string | null | undefined, name: string, remove = false) {
   if (!web || !channel || !ts) return;
   try {
     const args = { channel, timestamp: ts, name };
-    // Not wrapped in bounded(): callers chain the removal after the add, so they must wait for the real request
-    // (the client's own 10s timeout and 2 retries bound it).
     await (remove ? web.reactions.remove(args) : web.reactions.add(args));
   } catch (e) {
-    log.debug(`reaction ${name} failed: ${(e as Error).message}`);
+    const msg = (e as Error).message;
+    // A missing scope fails every time: say so once, loudly enough to notice.
+    if (/missing_scope|not_allowed_token_type/.test(msg) && !reactionWarned) {
+      reactionWarned = true;
+      log.warn(`can't add reactions (${msg}): add the reactions:write scope to the Slack app and reinstall it`);
+    } else log.debug(`reaction ${name} failed: ${msg}`);
   }
 }
 

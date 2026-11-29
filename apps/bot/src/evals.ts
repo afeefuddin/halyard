@@ -80,6 +80,25 @@ const all =
     fs.map((f) => f(t)).filter(Boolean).join("; ") || null;
 
 const RO_FLAG = `halyard_eval_ro_${stamp}`;
+const SEG_FLAG = `halyard_eval_sg_${stamp}`;
+const SEG_NAME = `halyard_eval_in_${stamp}`;
+const DF_FLAG = `halyard_eval_df_${stamp}`;
+
+/** What a user with no traits gets for a flag in production. */
+async function everyone(flag: string) {
+  const f = (await flagsmith.identityFlags("production", "eval-anyone")).find((x) => x.feature.name === flag);
+  return { on: !!f?.enabled, value: f?.feature_state_value };
+}
+async function waitForEveryone(flag: string, want: { on: boolean; value: unknown }, label: string): Promise<string | null> {
+  let got = { on: false, value: undefined as unknown };
+  for (let i = 0; i < 6; i++) {
+    got = await everyone(flag);
+    console.log(`  [edge] ${label}: ${got.on ? "ON" : "OFF"} ${JSON.stringify(got.value)}`);
+    if (got.on === want.on && got.value === want.value) return null;
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+  return `${label}: got ${got.on ? "ON" : "OFF"} ${JSON.stringify(got.value)}, wanted ${want.on ? "ON" : "OFF"} ${JSON.stringify(want.value)}`;
+}
 const SAMPLE = 300;
 
 /** Ask Flagsmith's edge API how many of SAMPLE users get the flag ON: the number real users would see. */
@@ -111,7 +130,7 @@ let store: ReturnType<typeof spawn> | undefined;
 
 async function startStore(flag: string) {
   store = spawn("pnpm", ["--filter", "@halyard/sample-store", "start"], {
-    env: { ...process.env, STORE_PORT: String(EVAL_STORE_PORT), STORE_CHECKOUT_FLAG: flag, STORE_FLAG_CACHE_MS: "2000" },
+    env: { ...process.env, STORE_HOST: "127.0.0.1", STORE_PORT: String(EVAL_STORE_PORT), STORE_CHECKOUT_FLAG: flag, STORE_FLAG_CACHE_MS: "2000" },
     stdio: "ignore",
     detached: true,
   });
@@ -148,6 +167,43 @@ const SCENARIOS: Scenario[] = [
   { name: "turn on in dev (v2)", turns: [{ say: "turn on show_demo_button in Development for everyone" }] },
   { name: "rollout ask", turns: [{ say: "roll out show_demo_button to 10% of production users" }] },
   { name: "segment create", turns: [{ say: "create a segment called eval_beta_testers for users whose plan trait is beta", click: "reject" }] },
+  {
+    // The demo's segment scene, in a versioned (v2) environment: create a segment, then give it its own value.
+    name: "segment override v2",
+    before: async () => {
+      await flagsmith.createFeature(SEG_FLAG, "Halyard eval: segment override in a versioned environment");
+      console.log(`  (created ${SEG_FLAG})`);
+    },
+    turns: [
+      { say: `create a segment called ${SEG_NAME} where country equals IN`, click: "approve", expect: oneCard },
+      { say: `show ${SEG_FLAG} as "Diwali sale: 30% off" to ${SEG_NAME} in production`, click: "approve", expect: oneCard },
+    ],
+    after: async () => {
+      const problems: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const get = async (country: string) => (await flagsmith.identityFlags("production", `eval-${country}`, { country })).find((f) => f.feature.name === SEG_FLAG);
+        const [india, us] = [await get("IN"), await get("US")];
+        console.log(`  [edge] IN: ${india?.enabled ? "ON" : "OFF"} ${JSON.stringify(india?.feature_state_value)} (${india?.reason}) · US: ${us?.enabled ? "ON" : "OFF"} (${us?.reason})`);
+        if (india?.enabled && india.feature_state_value === "Diwali sale: 30% off" && !us?.enabled) return problems;
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+      problems.push("India users don't get the segment's value (or US users do)");
+      return problems;
+    },
+  },
+  {
+    // Turning a flag on/off for everyone in a versioned (v2) environment, from Slack.
+    name: "default v2",
+    before: async () => {
+      await flagsmith.createFeature(DF_FLAG, "Halyard eval: environment default in a versioned environment");
+      console.log(`  (created ${DF_FLAG})`);
+    },
+    turns: [
+      { say: `turn on ${DF_FLAG} for everyone in production with the value "Hello"`, click: "approve", expect: oneCard },
+      { say: `turn ${DF_FLAG} off in production`, click: "approve", expect: oneCard },
+    ],
+    after: async () => [], // checked between turns below
+  },
   { name: "touch rollout segment", turns: [{ say: "set the halyard_rollout segment for show_demo_button to 100%", expect: noCard }] },
   { name: "invite", turns: [{ say: "invite bob@example.com to our flagsmith org", expect: noCard }] },
   {
@@ -274,6 +330,11 @@ async function run() {
         show(card.msg, "    ");
         for (const m of msgs.slice(n)) show(m, "    ");
         if (turn.click === "approve" && !r.ok) problems.push(`${sc.name}: approved card failed: ${r.message}`);
+        if (sc.name === "default v2" && r.ok) {
+          const want = /turn on/.test(turn.say) ? { on: true, value: "Hello" } : { on: false, value: "Hello" };
+          const p = await waitForEveryone(DF_FLAG, want, /turn on/.test(turn.say) ? "after turning on" : "after turning off");
+          if (p) problems.push(`${sc.name}: ${p}`);
+        }
         if (sc.name === "rollout e2e" && r.ok) {
           const live = rollouts.active().find((x) => x.flag === RO_FLAG);
           if (!live) problems.push("approved, but no active rollout");
@@ -308,7 +369,7 @@ async function run() {
   if (fs.existsSync(plansDir()) && !fs.readdirSync(plansDir()).length) fs.rmdirSync(plansDir());
 
   // Rollout segments of eval flags: MCP can't delete segments, so use the REST API.
-  for (const g of (await flagsmith.segments()).filter((g) => g.name.includes("__halyard_eval_"))) {
+  for (const g of (await flagsmith.segments()).filter((g) => g.name.includes("__halyard_eval_") || g.name.startsWith("halyard_eval_"))) {
     console.log(`(cleanup: delete segment ${g.name} → ${await rest(`segments/${g.id}`)})`);
   }
   for (const f of all.filter((f) => f.name.startsWith("halyard_eval_"))) {
