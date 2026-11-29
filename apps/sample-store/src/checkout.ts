@@ -1,5 +1,6 @@
 import { flagsFor } from "./flags.js";
 import { track } from "./telemetry.js";
+import { chargeCard } from "./payments.js";
 
 // Error injection for the demo (set from the simulator): only the NEW checkout breaks.
 export const chaos = { newCheckoutErrorRate: 0 };
@@ -17,8 +18,9 @@ export interface CheckoutResult {
   total: number;
 }
 
-function legacyCheckout(cart: number[]): CheckoutResult {
+async function legacyCheckout(userId: string, cart: number[]): Promise<CheckoutResult> {
   const total = cart.reduce((a, b) => a + b, 0);
+  await chargeCard(userId, total, "tok_saved_card");
   return { flow: "legacy", ok: true, completed: Math.random() < 0.6, total };
 }
 
@@ -32,7 +34,7 @@ export async function checkout(userId: string, cart: number[]): Promise<Checkout
   const flags = await flagsFor(userId);
   const enabled = flags.isFeatureEnabled(FLAG);
   try {
-    const result = enabled ? newCheckout(cart) : legacyCheckout(cart);
+    const result = enabled ? newCheckout(cart) : await legacyCheckout(userId, cart);
     track({ user_id: userId, flag: FLAG, environment, enabled, ok: true });
     if (result.completed) track({ user_id: userId, flag: FLAG, environment, enabled, name: "checkout_completed" });
     return result;
