@@ -37,7 +37,7 @@ pnpm who                      # which shoppers currently get the new checkout (f
 pnpm sim                      # simulated traffic (pnpm sim --users 500 --rps 10)
 ```
 
-Tests: `pnpm test` · Typecheck: `pnpm typecheck`
+Run the tests with `pnpm test` and the type checker with `pnpm typecheck`.
 
 ## Demo script (~3 min)
 
