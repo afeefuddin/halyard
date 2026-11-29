@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,6 +38,9 @@ export const config = {
   },
   github: {
     token: str("GITHUB_TOKEN"),
+    /** GitHub App (preferred: posts as "<app>[bot]" instead of a person). */
+    appId: str("GITHUB_APP_ID"),
+    appKeyPath: path.resolve(ROOT_DIR, str("GITHUB_APP_PRIVATE_KEY_PATH", "github-app.pem")),
     repo: str("GITHUB_REPO"), // "owner/name"
     baseBranch: str("GITHUB_BASE_BRANCH", "main"),
   },
@@ -89,7 +93,7 @@ export function missing(feature: FeatureName): string[] {
     if (!config.slack.channelId) m.push("SLACK_CHANNEL_ID");
   }
   if (feature === "github") {
-    if (!config.github.token) m.push("GITHUB_TOKEN");
+    if (!config.github.token && !(config.github.appId && fs.existsSync(config.github.appKeyPath))) m.push("GITHUB_APP_ID + github-app.pem (or GITHUB_TOKEN)");
     if (!config.github.repo) m.push("GITHUB_REPO");
   }
   if (feature === "llm") {

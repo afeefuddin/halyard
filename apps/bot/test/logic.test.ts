@@ -22,7 +22,7 @@ test("plan: defaults, percent strings, ascending stages, adds 100", () => {
 
 test("score: payments change without a flag is risky; tests/docs are not; flagged code is lower", () => {
   const risky = scoreDiff([{ filename: "src/payments/charge.ts", additions: 40, deletions: 2, patch: "+const res = await fetch(stripeUrl)\n+charge(amount)" }]);
-  assert.ok(risky.score >= 50, `score ${risky.score}`);
+  assert.ok(risky.score >= 60, `a new payment API call must cross the comment threshold (60), got ${risky.score}`);
   assert.ok(risky.categories.includes("payments"));
   const docs = scoreDiff([{ filename: "README.md", additions: 10, deletions: 0, patch: "+payment docs" }]);
   assert.equal(docs.score, 0);

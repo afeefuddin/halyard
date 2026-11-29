@@ -8,7 +8,7 @@ export const chaos = { newCheckoutErrorRate: 0 };
 const environment = process.env.STORE_ENVIRONMENT ?? process.env.FLAGSMITH_DEFAULT_ENV ?? "production";
 
 // The flag that switches to the new checkout (override to test with a throwaway flag).
-const FLAG = process.env.STORE_CHECKOUT_FLAG ?? "new_checkout";
+export const FLAG = process.env.STORE_CHECKOUT_FLAG ?? "new_checkout";
 
 export interface CheckoutResult {
   flow: "new" | "legacy";

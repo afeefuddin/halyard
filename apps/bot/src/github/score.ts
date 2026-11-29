@@ -59,6 +59,15 @@ export function scoreDiff(files: DiffFile[], weights: Record<string, number> = {
     hits.forEach((h) => riskyFiles.add(h.filename));
   }
 
+  // Money leaving through a new outside call is riskier than either alone (a new payment provider, a refund API…).
+  const rule = (c: string) => RAISE.find((r) => r.category === c)!;
+  const moneyOut = code.filter((f) => rule("payments").test(f, addedLines(f.patch)) && rule("external_api").test(f, addedLines(f.patch)));
+  if (moneyOut.length) {
+    score += Math.max(0, 15 + (weights.payments_external ?? 0));
+    categories.add("payments_external");
+    reasons.push("sends payment data to an outside service");
+  }
+
   const userFacingAdds = code.reduce((n, f) => n + f.additions, 0);
   if (userFacingAdds > 150) {
     score += Math.max(0, 10 + (weights.large_change ?? 0));

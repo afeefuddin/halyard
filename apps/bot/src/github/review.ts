@@ -1,5 +1,6 @@
 import { Octokit } from "@octokit/rest";
 import { config } from "../config.js";
+import { githubToken } from "./auth.js";
 import { logger } from "../log.js";
 import { activity, prReviews } from "../store/repo.js";
 import { kvGet, kvSet } from "../store/db.js";
@@ -12,7 +13,13 @@ const log = logger("github");
 
 let kit: Octokit | undefined;
 export function gh(): Octokit {
-  kit ??= new Octokit({ auth: config.github.token, userAgent: "halyard-bot" });
+  if (!kit) {
+    kit = new Octokit({ userAgent: "halyard-bot" });
+    // Fresh credentials per request: GitHub App tokens expire hourly.
+    kit.hook.before("request", async (o) => {
+      o.headers.authorization = `token ${await githubToken()}`;
+    });
+  }
   return kit;
 }
 export function repo() {

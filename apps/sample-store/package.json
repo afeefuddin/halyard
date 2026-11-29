@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "tsx --env-file-if-exists=../../.env src/server.ts",
-    "typecheck": "tsc -p ."
+    "typecheck": "tsc -p .",
+    "who": "tsx --env-file-if-exists=../../.env src/who.ts"
   },
   "dependencies": {
     "flagsmith-nodejs": "8.1.2"

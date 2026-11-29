@@ -32,6 +32,8 @@ Three terminals:
 ```bash
 pnpm bot                      # Halyard (Slack + runner + scheduler) on 127.0.0.1:4100
 pnpm shop                     # sample store on 127.0.0.1:4200 (not `pnpm store`: that is a pnpm built-in)
+                              #   open /?user=user-1 (user-2, user-3… are other shoppers)
+pnpm who                      # which shoppers currently get the new checkout (for filming)
 pnpm sim                      # simulated traffic (pnpm sim --users 500 --rps 10)
 ```
 

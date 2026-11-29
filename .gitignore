@@ -4,3 +4,6 @@ data/
 *.db
 *.db-*
 *.swp
+
+# GitHub App private key
+*.pem

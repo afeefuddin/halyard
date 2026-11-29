@@ -11,7 +11,8 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm --filter @halyard/bot test",
     "seed": "pnpm --filter @halyard/bot seed",
-    "evals": "pnpm --filter @halyard/bot evals --"
+    "evals": "pnpm --filter @halyard/bot evals --",
+    "who": "pnpm --filter @halyard/sample-store who --"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
